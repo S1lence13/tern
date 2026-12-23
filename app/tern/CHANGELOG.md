@@ -21,6 +21,7 @@ versions (`src/changelog.rs`).
 - AI usage cards show when a limit will run out before it resets
 - `tern agents wait --until idle,waiting_input` also returns when an agent needs your input, and prints which state it is in
 - `tern events --filter status_changed` prints each pane's current state, then every change
+- `tern remote pair --addr IP:PORT` advertises up to four explicit direct addresses in the pairing link and QR code
 - Files pane: ⌦ (Delete on Windows and Linux) moves the selection to the Trash, and ⇧⌦ (Shift+Delete) deletes it permanently after asking first
 
 #### omp & agent chats
