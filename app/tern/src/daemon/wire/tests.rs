@@ -188,6 +188,12 @@ fn every_message_round_trips_through_a_frame() {
 		Request::CloseWindow,
 		Request::FollowViewers,
 		Request::Viewed,
+		Request::SessionEnv(BTreeMap::from([
+			(String::from("DISPLAY"), String::from(":0")),
+			(String::from("WAYLAND_DISPLAY"), String::from("wayland-0")),
+			(String::from("XDG_SESSION_TYPE"), String::from("wayland")),
+		])),
+		Request::SessionEnv(BTreeMap::new()),
 		Request::Stop,
 		Request::Upgrade {
 			id:       4,

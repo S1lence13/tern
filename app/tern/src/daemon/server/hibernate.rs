@@ -1934,7 +1934,7 @@ impl Daemon {
 				return;
 			},
 		};
-		if let Err(error) = self.wake(pane) {
+		if let Err(error) = self.wake_for(from, pane) {
 			self.send(from, &Reply::SleepAnswer { id: 0, pane, error: Some(error), input: true });
 			return;
 		}
@@ -1948,6 +1948,20 @@ impl Daemon {
 			.pending
 			.requests
 			.push(QueuedInput { from, is_cli, request });
+	}
+
+	/// Like [`Self::wake`], refreshing a sleeping local pane's allowlisted
+	/// graphical-session environment from the local client `from` waking it.
+	pub(super) fn wake_for(&mut self, from: u64, pane: u64) -> Result<(), String> {
+		let session_env = self.client_session_env(from, None);
+		if !session_env.is_empty()
+			&& let Some(p) = self.panes.get_mut(&pane)
+			&& p.identity.acting().method == crate::daemon::identity::Method::Local
+			&& !p.sleep.is_awake()
+		{
+			p.session_env = session_env;
+		}
+		self.wake(pane)
 	}
 
 	/// Wakes a pane, or schedules the wake immediately after shutdown.
@@ -2048,8 +2062,8 @@ impl Daemon {
 			}
 		});
 		let (cols, rows, pixels, keep_open) = (meta.cols, meta.rows, meta.pixels, meta.keep_open);
-		let (identity, window, prompt, limits) =
-			(p.identity.clone(), p.window.clone(), p.prompt, p.limits);
+		let (identity, window, prompt, limits, session_env) =
+			(p.identity.clone(), p.window.clone(), p.prompt, p.limits, p.session_env.clone());
 		let kept_shell_started = h.kept_shell_started;
 		if let Some(shell) = h.kept_shell.as_ref()
 			&& kept_shell_replaced(shell, kept_shell_started, &program)
@@ -2107,7 +2121,14 @@ impl Daemon {
 				} else {
 					vec![(String::from(RESUME_ENV), String::from("1"))]
 				};
-				match self.spawn_term(&spawn, &identity, &window, resume_file.as_deref(), &env) {
+				match self.spawn_term(
+					&spawn,
+					&identity,
+					&window,
+					resume_file.as_deref(),
+					&env,
+					&session_env,
+				) {
 					Ok(spawned) => (spawned.term, None, None, scoped.or(launch.typed), resume_file),
 					Err(error) => {
 						if let Some(path) = resume_file {
@@ -2722,6 +2743,7 @@ impl Daemon {
 			keep_awake:    saved.keep_awake,
 			instance:      1,
 			last_cpu:      None,
+			session_env:   Vec::new(),
 		});
 		self.sync_panes();
 	}

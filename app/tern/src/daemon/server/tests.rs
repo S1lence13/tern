@@ -4638,6 +4638,7 @@ pub(super) fn fed_pane(daemon: &mut Daemon, pane: u64, window: &str) {
 		keep_awake: false,
 		instance: 1,
 		last_cpu: None,
+		session_env: Vec::new(),
 	});
 }
 
@@ -7876,4 +7877,222 @@ fn an_older_window_hears_a_large_ui_entry_failed() {
 		assert_eq!(old.plugins[1].status, Status::Ready);
 		assert_eq!(old.plugins[1].ui.len(), 1);
 	}
+}
+
+#[test]
+fn session_env_is_filtered_for_local_clients_and_ignored_for_remote_and_tray() {
+	use std::collections::BTreeMap;
+
+	let (_, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(Path::new("daemon.sock"), Store::new(None), notes);
+	let hello = |kind, identity, window: &str| Request::Hello {
+		version: wire::VERSION,
+		identity,
+		kind,
+		window: window.to_owned(),
+		fresh: false,
+		every: false,
+	};
+	let remote_id = Identity::chain(
+		vec![],
+		Hop::new("alice@github", Method::Tailscale, "100.64.0.2", "box", "alice"),
+	);
+	let _w = join(&mut daemon, 1);
+	daemon.note(Note::Request(1, hello(ClientKind::Window, None, "")));
+	let _c = join(&mut daemon, 2);
+	daemon.note(Note::Request(2, hello(ClientKind::Cli, None, "")));
+	let _r = join(&mut daemon, 3);
+	daemon.note(Note::Request(3, hello(ClientKind::Window, Some(remote_id), "")));
+	let _t = join(&mut daemon, 4);
+	daemon.note(Note::Request(4, hello(ClientKind::Tray, None, "")));
+
+	let payload = BTreeMap::from([
+		(String::from("DISPLAY"), String::from(":0")),
+		(String::from("WAYLAND_DISPLAY"), String::from("wayland-0")),
+		(String::from("XAUTHORITY"), String::from("/run/user/1000/.mutter-Xwaylandauth.1")),
+		(String::from("XDG_SESSION_TYPE"), String::from("wayland")),
+		(String::from("DBUS_SESSION_BUS_ADDRESS"), String::from("unix:path=/run/user/1000/bus")),
+		(String::from("HYPRLAND_INSTANCE_SIGNATURE"), String::from("sig-1")),
+		(String::from("SWAYSOCK"), String::new()),
+		(String::from("NO_COLOR"), String::from("1")),
+		(String::from("LD_PRELOAD"), String::from("/tmp/evil.so")),
+		(String::from("PATH"), String::from("/tmp/evil")),
+	]);
+	for id in [1, 2, 3, 4] {
+		daemon.note(Note::Request(id, Request::SessionEnv(payload.clone())));
+	}
+
+	let expected = vec![
+		(String::from("DBUS_SESSION_BUS_ADDRESS"), String::from("unix:path=/run/user/1000/bus")),
+		(String::from("DISPLAY"), String::from(":0")),
+		(String::from("HYPRLAND_INSTANCE_SIGNATURE"), String::from("sig-1")),
+		(String::from("WAYLAND_DISPLAY"), String::from("wayland-0")),
+		(String::from("XAUTHORITY"), String::from("/run/user/1000/.mutter-Xwaylandauth.1")),
+		(String::from("XDG_SESSION_TYPE"), String::from("wayland")),
+	];
+	assert_eq!(daemon.clients[&1].conn.session_env, expected);
+	assert_eq!(daemon.clients[&2].conn.session_env, expected);
+	assert!(daemon.clients[&3].conn.session_env.is_empty(), "remote client must be ignored");
+	assert!(daemon.clients[&4].conn.session_env.is_empty(), "tray client must be ignored");
+
+	// A local pane keeps its session_env; a remote requester never inherits it.
+	fed_pane(&mut daemon, 10, "");
+	daemon.panes.get_mut(&10).unwrap().session_env = expected.clone();
+	assert_eq!(daemon.client_session_env(3, Some(10)), Vec::<(String, String)>::new());
+
+	// A local CLI without its own SessionEnv preserves the pane's on restart,
+	// while a local window with fresh SessionEnv overrides it.
+	daemon.note(Note::Request(2, Request::SessionEnv(BTreeMap::new())));
+	assert_eq!(daemon.client_session_env(2, Some(10)), expected);
+	let updated = BTreeMap::from([(String::from("WAYLAND_DISPLAY"), String::from("wayland-1"))]);
+	daemon.note(Note::Request(1, Request::SessionEnv(updated)));
+	assert_eq!(daemon.client_session_env(1, Some(10)), vec![(
+		String::from("WAYLAND_DISPLAY"),
+		String::from("wayland-1")
+	)]);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_pane_gets_clients_session_env_without_mutating_daemon_or_leaking_to_remote() {
+	use std::collections::BTreeMap;
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let (wakeup, notes) = channel().expect("channel");
+	let mut daemon = Daemon::new(&dir.path().join("daemon.sock"), Store::new(None), notes);
+	let hello = |kind, identity, window: &str| Request::Hello {
+		version: wire::VERSION,
+		identity,
+		kind,
+		window: window.to_owned(),
+		fresh: false,
+		every: false,
+	};
+	let remote_id = Identity::chain(
+		vec![],
+		Hop::new("alice@github", Method::Tailscale, "100.64.0.2", "box", "alice"),
+	);
+
+	let _w1 = join(&mut daemon, 1);
+	daemon.note(Note::Request(1, hello(ClientKind::Window, None, "")));
+	daemon.note(Note::Request(
+		1,
+		Request::SessionEnv(BTreeMap::from([
+			(String::from("DISPLAY"), String::from(":1010")),
+			(String::from("WAYLAND_DISPLAY"), String::from("wayland-10")),
+			(String::from("XAUTHORITY"), String::from("/tmp/xauth-10")),
+			(String::from("XDG_SESSION_TYPE"), String::from("wayland")),
+			(String::from("DBUS_SESSION_BUS_ADDRESS"), String::from("unix:path=/tmp/bus-10")),
+			(String::from("HYPRLAND_INSTANCE_SIGNATURE"), String::from("sig-10")),
+			(String::from("TERN_DISALLOWED_GUI_TEST"), String::from("nope")),
+		])),
+	));
+
+	let _w2 = join(&mut daemon, 2);
+	daemon.note(Note::Request(2, hello(ClientKind::Window, None, "2")));
+	daemon.note(Note::Request(
+		2,
+		Request::SessionEnv(BTreeMap::from([
+			(String::from("DISPLAY"), String::from(":2020")),
+			(String::from("WAYLAND_DISPLAY"), String::from("wayland-20")),
+		])),
+	));
+
+	let _remote = join(&mut daemon, 3);
+	daemon.note(Note::Request(3, hello(ClientKind::Window, Some(remote_id), "3")));
+	daemon.note(Note::Request(
+		3,
+		Request::SessionEnv(BTreeMap::from([
+			(String::from("DISPLAY"), String::from(":9998")),
+			(String::from("WAYLAND_DISPLAY"), String::from("wayland-99")),
+		])),
+	));
+
+	let dump = |name: &str| {
+		let out = dir.path().join(name);
+		let script = format!(
+			concat!(
+				"printf 'DISPLAY=%s\\nWAYLAND_DISPLAY=%s\\nXAUTHORITY=%s\\n",
+				"XDG_SESSION_TYPE=%s\\nDBUS=%s\\nHYPR=%s\\nBAD=%s\\nDONE\\n' ",
+				"\"${{DISPLAY:-}}\" \"${{WAYLAND_DISPLAY:-}}\" \"${{XAUTHORITY:-}}\" ",
+				"\"${{XDG_SESSION_TYPE:-}}\" \"${{DBUS_SESSION_BUS_ADDRESS:-}}\" ",
+				"\"${{HYPRLAND_INSTANCE_SIGNATURE:-}}\" \"${{TERN_DISALLOWED_GUI_TEST:-}}\" > '{}'"
+			),
+			out.display()
+		);
+		(out, script)
+	};
+	let spawn = |pane, script: String| Spawn {
+		pane,
+		cwd: dir.path().to_string_lossy().into_owned(),
+		program: String::from("/bin/sh"),
+		args: vec![String::from("-c"), script],
+		cols: 80,
+		rows: 24,
+		theme: None,
+		keep_open: true,
+		prompt: None,
+		plugin: None,
+		limits: None,
+		reopens: None,
+	};
+
+	let (out1, s1) = dump("pane1.env");
+	let (out2, s2) = dump("pane2.env");
+	let (out3, s3) = dump("pane3.env");
+	daemon.note(Note::Request(1, Request::Spawn(spawn(11, s1))));
+	daemon.note(Note::Request(2, Request::Spawn(spawn(12, s2))));
+	daemon.note(Note::Request(3, Request::Spawn(spawn(13, s3))));
+
+	let read_done = |path: &Path, daemon: &mut Daemon| -> String {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		loop {
+			if let Ok(note) = wakeup.rx.recv_timeout(Duration::from_millis(20)) {
+				daemon.note(note);
+			}
+			if let Ok(text) = std::fs::read_to_string(path)
+				&& text.contains("DONE\n")
+			{
+				return text;
+			}
+			assert!(Instant::now() < deadline, "{} never finished", path.display());
+		}
+	};
+
+	let env1 = read_done(&out1, &mut daemon);
+	assert!(env1.contains("DISPLAY=:1010\n"), "{env1}");
+	assert!(env1.contains("WAYLAND_DISPLAY=wayland-10\n"), "{env1}");
+	assert!(env1.contains("XAUTHORITY=/tmp/xauth-10\n"), "{env1}");
+	assert!(env1.contains("XDG_SESSION_TYPE=wayland\n"), "{env1}");
+	assert!(env1.contains("DBUS=unix:path=/tmp/bus-10\n"), "{env1}");
+	assert!(env1.contains("HYPR=sig-10\n"), "{env1}");
+	assert!(env1.contains("BAD=\n"), "non-allowlisted var leaked: {env1}");
+
+	let env2 = read_done(&out2, &mut daemon);
+	assert!(env2.contains("DISPLAY=:2020\n"), "{env2}");
+	assert!(env2.contains("WAYLAND_DISPLAY=wayland-20\n"), "{env2}");
+	assert!(!env2.contains("sig-10"), "window 1's env leaked into window 2: {env2}");
+	assert!(!env2.contains("/tmp/xauth-10"), "window 1's XAUTHORITY leaked into window 2: {env2}");
+
+	let env3 = read_done(&out3, &mut daemon);
+	assert!(!env3.contains(":1010"), "window 1's DISPLAY leaked into remote pane: {env3}");
+	assert!(!env3.contains(":2020"), "window 2's DISPLAY leaked into remote pane: {env3}");
+	assert!(!env3.contains(":9998"), "remote client forged DISPLAY: {env3}");
+	assert!(!env3.contains("wayland-10"), "window 1's WAYLAND_DISPLAY leaked into remote: {env3}");
+	assert!(!env3.contains("wayland-99"), "remote client forged WAYLAND_DISPLAY: {env3}");
+	assert!(daemon.panes[&13].session_env.is_empty());
+
+	// Restarting pane 11 after local window 1 updates its SessionEnv uses the
+	// new value.
+	let (out1_restarted, s1_restarted) = dump("pane1-restarted.env");
+	daemon.note(Note::Request(
+		1,
+		Request::SessionEnv(BTreeMap::from([(
+			String::from("WAYLAND_DISPLAY"),
+			String::from("wayland-11"),
+		)])),
+	));
+	daemon.note(Note::Request(1, Request::RestartPane { id: 1, spawn: spawn(11, s1_restarted) }));
+	let env1_restarted = read_done(&out1_restarted, &mut daemon);
+	assert!(env1_restarted.contains("WAYLAND_DISPLAY=wayland-11\n"), "{env1_restarted}");
 }

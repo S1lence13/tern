@@ -2103,3 +2103,192 @@ fn a_daemon_hanging_up_on_the_hello_is_told_apart_from_none() {
 	let error = Client::connect_as(&socket, ClientKind::Window, "2").expect_err("nobody there");
 	assert!(matches!(ConnectError::from(error), ConnectError::Failed(_)));
 }
+
+/// Env var naming the daemon socket for [`local_gui_client_child`].
+#[cfg(target_os = "linux")]
+const GUI_ENV_SOCKET: &str = "TERN_TEST_GUI_ENV_SOCKET";
+/// Env var naming the output file for [`local_gui_client_child`].
+#[cfg(target_os = "linux")]
+const GUI_ENV_OUT: &str = "TERN_TEST_GUI_ENV_OUT";
+
+/// Connects to [`GUI_ENV_SOCKET`] as a normal local window client (so
+/// `Client::handshake` captures its Linux graphical-session environment) and
+/// spawns a pane that writes its inherited variables to [`GUI_ENV_OUT`].
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "child of local_pane_gets_graphical_session_env_when_daemon_predates_compositor"]
+fn local_gui_client_child() {
+	let Some(socket) = std::env::var_os(GUI_ENV_SOCKET).map(PathBuf::from) else {
+		return;
+	};
+	let Some(out) = std::env::var_os(GUI_ENV_OUT).map(PathBuf::from) else {
+		return;
+	};
+	let (client, welcome) = connect(&socket);
+	let id = welcome.ids + 1;
+	let script = format!(
+		concat!(
+			"printf 'DISPLAY=%s\\nWAYLAND_DISPLAY=%s\\nXAUTHORITY=%s\\n",
+			"XDG_SESSION_TYPE=%s\\nDBUS=%s\\nHYPR=%s\\nBAD=%s\\nDONE\\n' ",
+			"\"${{DISPLAY:-}}\" \"${{WAYLAND_DISPLAY:-}}\" \"${{XAUTHORITY:-}}\" ",
+			"\"${{XDG_SESSION_TYPE:-}}\" \"${{DBUS_SESSION_BUS_ADDRESS:-}}\" ",
+			"\"${{HYPRLAND_INSTANCE_SIGNATURE:-}}\" \"${{TERN_DISALLOWED_GUI_ENV:-}}\" > '{}'; sleep \
+			 5"
+		),
+		out.display()
+	);
+	let _term = client.spawn(pane(id, "/bin/sh", &["-c", &script]), Config::default());
+	let deadline = Instant::now() + Duration::from_secs(10);
+	while !std::fs::read_to_string(&out).is_ok_and(|t| t.contains("DONE\n")) {
+		assert!(Instant::now() < deadline, "child pane never wrote env output");
+		thread::sleep(Duration::from_millis(20));
+	}
+	client.detach();
+}
+
+/// A real `tern daemon` started without any graphical-session variables still
+/// supplies a local GUI window's allowlisted Wayland/X11/D-Bus/compositor
+/// environment to panes it launches, while keeping those variables out of
+/// remote panes on the same daemon.
+#[cfg(target_os = "linux")]
+#[test]
+fn local_pane_gets_graphical_session_env_when_daemon_predates_compositor() {
+	use std::collections::BTreeMap;
+
+	use tern::daemon::identity::{Hop, Identity, Method};
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let socket = dir.path().join("gui-env.sock");
+	let mut cmd = Command::new(checkout::tern());
+	cmd.args(["daemon", "--socket"])
+		.arg(&socket)
+		.env("SHELL", "/bin/sh");
+	for var in [
+		"DISPLAY",
+		"XAUTHORITY",
+		"WAYLAND_DISPLAY",
+		"XDG_RUNTIME_DIR",
+		"XDG_CURRENT_DESKTOP",
+		"XDG_CONFIG_DIRS",
+		"XDG_SESSION_TYPE",
+		"XDG_SESSION_DESKTOP",
+		"DBUS_SESSION_BUS_ADDRESS",
+		"HYPRLAND_INSTANCE_SIGNATURE",
+		"SWAYSOCK",
+		"I3SOCK",
+		"NIRI_SOCKET",
+	] {
+		cmd.env_remove(var);
+	}
+	let _daemon = Daemon { child: cmd.spawn().expect("daemon starts"), socket: socket.clone() };
+
+	// Wait until the headless daemon accepts connections.
+	let (probe, _) = connect_cli(&socket);
+	probe.detach();
+
+	// 1. A local GUI window client connects with Linux graphical-session vars
+	//    via the real `Client::handshake` path and spawns a local pane.
+	let local_out = dir.path().join("local-pane.env");
+	let status = Command::new(std::env::current_exe().expect("test binary"))
+		.args(["daemon::local_gui_client_child", "--exact", "--ignored", "--nocapture"])
+		.env(GUI_ENV_SOCKET, &socket)
+		.env(GUI_ENV_OUT, &local_out)
+		.env("DISPLAY", ":42")
+		.env("WAYLAND_DISPLAY", "wayland-42")
+		.env("XAUTHORITY", "/run/user/1000/.mutter-Xwaylandauth.test")
+		.env("XDG_SESSION_TYPE", "wayland")
+		.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus-test")
+		.env("HYPRLAND_INSTANCE_SIGNATURE", "hypr-test-sig")
+		.env("TERN_DISALLOWED_GUI_ENV", "must-not-forward")
+		.env_remove("TERN_IDENTITY")
+		.status()
+		.expect("local child runs");
+	assert!(status.success(), "local child failed: {status}");
+
+	let local_env = std::fs::read_to_string(&local_out).expect("local pane env");
+	assert!(local_env.contains("DISPLAY=:42\n"), "{local_env}");
+	assert!(local_env.contains("WAYLAND_DISPLAY=wayland-42\n"), "{local_env}");
+	assert!(
+		local_env.contains("XAUTHORITY=/run/user/1000/.mutter-Xwaylandauth.test\n"),
+		"{local_env}"
+	);
+	assert!(local_env.contains("XDG_SESSION_TYPE=wayland\n"), "{local_env}");
+	assert!(local_env.contains("DBUS=unix:path=/run/user/1000/bus-test\n"), "{local_env}");
+	assert!(local_env.contains("HYPR=hypr-test-sig\n"), "{local_env}");
+	assert!(local_env.contains("BAD=\n"), "disallowed env leaked into local pane: {local_env}");
+
+	// 2. While another local window with graphical env is attached, a remote
+	//    client on the same daemon must never receive any local GUI env (even if
+	//    it attempts to send `Request::SessionEnv`).
+	let (local_win, _) = connect(&socket);
+	local_win.set_session_env(BTreeMap::from([
+		(String::from("DISPLAY"), String::from(":43")),
+		(String::from("WAYLAND_DISPLAY"), String::from("wayland-43")),
+	]));
+
+	let mut stream = std::os::unix::net::UnixStream::connect(&socket).expect("remote connects");
+	let remote_id = Identity::chain(
+		vec![],
+		Hop::new("alice@github", Method::Tailscale, "100.64.0.9", "host", "alice"),
+	);
+	let hello = wire::Request::Hello {
+		version:  wire::VERSION,
+		identity: Some(remote_id),
+		kind:     ClientKind::Window,
+		window:   String::from("remote"),
+		fresh:    false,
+		every:    false,
+	};
+	wire::write_frame(&mut stream, &hello.frame().expect("hello frame")).expect("send hello");
+	let welcome_frame = wire::read_frame(&mut stream).expect("welcome frame");
+	let wire::Reply::Welcome { ids, .. } =
+		wire::Reply::decode(Bytes::from(welcome_frame)).expect("welcome")
+	else {
+		panic!("expected Welcome");
+	};
+	let forged = wire::Request::SessionEnv(BTreeMap::from([
+		(String::from("DISPLAY"), String::from(":99")),
+		(String::from("WAYLAND_DISPLAY"), String::from("wayland-99")),
+	]));
+	wire::write_frame(&mut stream, &forged.frame().expect("session_env frame"))
+		.expect("send forged");
+
+	let remote_out = dir.path().join("remote-pane.env");
+	let remote_script = format!(
+		concat!(
+			"printf 'DISPLAY=%s\\nWAYLAND_DISPLAY=%s\\nXAUTHORITY=%s\\n",
+			"XDG_SESSION_TYPE=%s\\nDBUS=%s\\nHYPR=%s\\nDONE\\n' ",
+			"\"${{DISPLAY:-}}\" \"${{WAYLAND_DISPLAY:-}}\" \"${{XAUTHORITY:-}}\" ",
+			"\"${{XDG_SESSION_TYPE:-}}\" \"${{DBUS_SESSION_BUS_ADDRESS:-}}\" ",
+			"\"${{HYPRLAND_INSTANCE_SIGNATURE:-}}\" > '{}'"
+		),
+		remote_out.display()
+	);
+	let spawn = wire::Request::Spawn(pane(ids + 1, "/bin/sh", &["-c", &remote_script]));
+	wire::write_frame(&mut stream, &spawn.frame().expect("spawn frame")).expect("send spawn");
+
+	let deadline = Instant::now() + Duration::from_secs(10);
+	let remote_env = loop {
+		if let Ok(text) = std::fs::read_to_string(&remote_out)
+			&& text.contains("DONE\n")
+		{
+			break text;
+		}
+		assert!(Instant::now() < deadline, "remote pane never wrote env output");
+		thread::sleep(Duration::from_millis(20));
+	};
+	assert!(remote_env.contains("DISPLAY=\n"), "DISPLAY leaked to remote pane: {remote_env}");
+	assert!(
+		remote_env.contains("WAYLAND_DISPLAY=\n"),
+		"WAYLAND_DISPLAY leaked to remote pane: {remote_env}"
+	);
+	assert!(remote_env.contains("XAUTHORITY=\n"), "XAUTHORITY leaked to remote pane: {remote_env}");
+	assert!(
+		remote_env.contains("XDG_SESSION_TYPE=\n"),
+		"XDG_SESSION_TYPE leaked to remote pane: {remote_env}"
+	);
+	assert!(remote_env.contains("DBUS=\n"), "DBUS leaked to remote pane: {remote_env}");
+	assert!(remote_env.contains("HYPR=\n"), "HYPR leaked to remote pane: {remote_env}");
+
+	local_win.detach();
+}

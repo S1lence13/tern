@@ -347,6 +347,14 @@ message Request {
   // 96; said once on each connection): another window of its key closing
   // for good ends nothing.
   message Viewed {}
+  // Allowlisted graphical-session variables of a local Linux client (level
+  // 97): applied only to panes started or restarted for that local client
+  // when the daemon predates the compositor. Ignored for remote clients and
+  // browser tabs, and never merged into the daemon's own environment.
+  message SessionEnv {
+    // Each allowlisted variable set (and not empty), by name.
+    map<string, string> vars = 1;
+  }
   // How much of a directory a listing wants.
   enum Depth {
     DEPTH_UNSPECIFIED = 0;
@@ -1131,6 +1139,8 @@ message Request {
     // Level 96.
     FollowViewers follow_viewers = 94;
     Viewed viewed = 95;
+    // Level 97.
+    SessionEnv session_env = 96;
   }
   // 71: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
   reserved 23, 29, 71;

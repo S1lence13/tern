@@ -2732,6 +2732,16 @@ impl Daemon {
 				}
 				self.tell_viewers();
 			},
+			Request::SessionEnv(vars) => {
+				if let Some(client) = self.clients.get_mut(&from)
+					&& matches!(client.conn.kind, ClientKind::Window | ClientKind::Cli)
+					&& client.conn.identity.acting().method == super::identity::Method::Local
+				{
+					client.conn.session_env = stencil_login::env::filter_desktop_session(vars)
+						.into_iter()
+						.collect();
+				}
+			},
 			Request::Focus => {
 				let changed = self.windows.focused.replace(from) != Some(from);
 				let Some(client) = self.clients.get(&from) else {
@@ -2821,7 +2831,7 @@ impl Daemon {
 				}
 				self.live_shown();
 				for pane in wake {
-					let _ = self.wake(pane);
+					let _ = self.wake_for(from, pane);
 				}
 			},
 			Request::LiveAudio => self.live_offered(from),
@@ -3083,7 +3093,7 @@ impl Daemon {
 				{
 					match request {
 						Request::Hibernate { .. } => self.begin_hibernate(pane),
-						Request::Wake { .. } => self.wake(pane),
+						Request::Wake { .. } => self.wake_for(from, pane),
 						Request::SetKeepAwake { on, .. } => {
 							self.set_keep_awake(pane, on);
 							Ok(())
@@ -3631,11 +3641,12 @@ impl Daemon {
 			.clients
 			.get(&from)
 			.map_or_else(|| self.local.clone(), |c| c.conn.identity.clone());
+		let session_env = self.client_session_env(from, restart.then_some(spawn.pane));
 		let skip = (!restart).then_some(from);
 		let window = current.map_or_else(|| self.window_of(from), |p| p.window.clone());
 		let replacing_block =
 			(restart && current.is_some() && spawn.plugin.is_some()).then(|| window.clone());
-		match self.start_reopened(spawn, identity, window) {
+		match self.start_reopened(spawn, identity, window, &session_env) {
 			Ok(()) => self.started(spawn.pane, from, skip, restart_id),
 			Err(error) => {
 				tracing::error!(id = spawn.pane, error = %error, "cannot spawn pane process");
@@ -3841,7 +3852,7 @@ impl Daemon {
 		}
 		if self.panes.get(&pane).is_some_and(|p| p.frozen().is_some()) {
 			if client.conn.version < wire::HIBERNATE_LEVEL && client.conn.kind.is_window() {
-				let _ = self.wake(pane);
+				let _ = self.wake_for(from, pane);
 			}
 			self.sync_asleep(from, pane, resuming);
 			return;
@@ -4093,6 +4104,29 @@ impl Daemon {
 		}
 	}
 
+	/// Allowlisted graphical-session variables for a pane started or
+	/// restarted by client `from`: the client's own (only for local
+	/// connections; remote clients never receive any), falling back on a
+	/// local restart to the pane's existing session environment when the
+	/// requester reported none (e.g. a local CLI script).
+	fn client_session_env(&self, from: u64, existing: Option<u64>) -> Vec<(String, String)> {
+		let Some(client) = self.clients.get(&from) else {
+			return Vec::new();
+		};
+		if !matches!(client.conn.kind, ClientKind::Window | ClientKind::Cli)
+			|| client.conn.identity.acting().method != super::identity::Method::Local
+		{
+			return Vec::new();
+		}
+		if !client.conn.session_env.is_empty() {
+			return client.conn.session_env.clone();
+		}
+		existing
+			.and_then(|pane| self.panes.get(&pane))
+			.map(|pane| pane.session_env.clone())
+			.unwrap_or_default()
+	}
+
 	/// Starts `spawn`'s program as pane `spawn.pane` of window key
 	/// `window`, on behalf of `identity`: its plugin block when it names
 	/// one, else its program (no program means this machine's shell) as the
@@ -4104,18 +4138,20 @@ impl Daemon {
 	/// When the block type is unknown here, or the pseudoterminal or the
 	/// program cannot start.
 	fn start(&mut self, spawn: &Spawn, identity: Identity, window: String) -> Result<(), String> {
-		self.start_with(spawn, identity, window, None)
+		self.start_with(spawn, identity, window, None, &[])
 	}
 
 	/// Like [`Self::start`], optionally passing a private one-time
 	/// `TERN_RESUME_FILE` for a restored shell pane to execute at its first
-	/// prompt.
+	/// prompt and allowlisted local graphical-session variables
+	/// (`session_env`).
 	fn start_with(
 		&mut self,
 		spawn: &Spawn,
 		identity: Identity,
 		window: String,
 		resume_file: Option<&Path>,
+		session_env: &[(String, String)],
 	) -> Result<(), String> {
 		let _span = tracing::debug_span!("pane_spawn", id = spawn.pane).entered();
 		let instance = self.panes.get(&spawn.pane).map_or(1, |p| p.instance + 1);
@@ -4126,8 +4162,13 @@ impl Daemon {
 			}
 			return self.start_block(spawn, launch, identity, window, instance);
 		}
+		let local_session_env = if identity.acting().method == super::identity::Method::Local {
+			session_env
+		} else {
+			&[]
+		};
 		let Spawned { term, program, args, cwd } =
-			self.spawn_term(spawn, &identity, &window, resume_file, &[])?;
+			self.spawn_term(spawn, &identity, &window, resume_file, &[], local_session_env)?;
 		tracing::debug!(
 			id = spawn.pane,
 			program = %program,
@@ -4177,6 +4218,7 @@ impl Daemon {
 			keep_awake: false,
 			instance,
 			last_cpu: None,
+			session_env: local_session_env.to_vec(),
 		});
 		self.prompt_open(spawn.pane);
 		self.sync_panes();
@@ -4185,9 +4227,10 @@ impl Daemon {
 
 	/// Starts `spawn`'s program (not a plugin block) for `identity` in
 	/// window key `window` on a terminal of its own, its output waking the
-	/// loop for its pane: with the one-time `resume_file` and `extra_env`
-	/// set. The program, arguments and directory it started with come back
-	/// with it.
+	/// loop for its pane: with the one-time `resume_file`, `extra_env`, and
+	/// allowlisted local graphical-session variables (`session_env`, ignored
+	/// for non-local identities) set. The program, arguments and directory it
+	/// started with come back with it.
 	fn spawn_term(
 		&mut self,
 		spawn: &Spawn,
@@ -4195,6 +4238,7 @@ impl Daemon {
 		window: &str,
 		resume_file: Option<&Path>,
 		extra_env: &[(String, String)],
+		session_env: &[(String, String)],
 	) -> Result<Spawned, String> {
 		let settings = Settings::load();
 		let (mut program, mut args) = if spawn.program.is_empty() {
@@ -4259,7 +4303,23 @@ impl Daemon {
 			.iter()
 			.map(String::as_str)
 			.collect();
-		let base_env = stencil_login::env::pane(&program, &argv);
+		let base_env = match (
+			stencil_login::env::pane(&program, &argv),
+			!session_env.is_empty() && identity.acting().method == super::identity::Method::Local,
+		) {
+			(Some(base), true) => {
+				let mut merged = base.into_owned();
+				for (key, value) in session_env {
+					if let Some(entry) = merged.iter_mut().find(|(existing, _)| existing == key) {
+						entry.1.clone_from(value);
+					} else {
+						merged.push((key.clone(), value.clone()));
+					}
+				}
+				Some(std::borrow::Cow::Owned(merged))
+			},
+			(base, _) => base,
+		};
 		// Opened from another machine, `pbcopy` copies to that machine's
 		// clipboard.
 		#[cfg(all(unix, hosts))]
@@ -4341,6 +4401,7 @@ const fn request_kind(request: &Request) -> &'static str {
 		Request::CloseWindow => "close_window",
 		Request::FollowViewers => "follow_viewers",
 		Request::Viewed => "viewed",
+		Request::SessionEnv(_) => "session_env",
 		Request::ListDir { .. } => "list_dir",
 		Request::CancelList { .. } => "cancel_list",
 		Request::Whoami { .. } => "whoami",

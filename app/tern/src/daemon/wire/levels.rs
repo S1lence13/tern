@@ -211,13 +211,21 @@ use super::*;
 /// as it closes for good, and windows hear who does
 /// ([`Request::FollowViewers`], [`Request::Viewed`], [`Reply::Viewers`],
 /// [`VIEWERS_LEVEL`]).
+/// 97: local Linux clients report their allowlisted graphical-session
+/// environment for panes they start ([`Request::SessionEnv`],
+/// [`SESSION_ENV_LEVEL`]).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 96;
+pub const VERSION: u32 = 97;
+
+/// The first level whose daemons take a local Linux client's allowlisted
+/// graphical-session environment for panes it starts
+/// ([`Request::SessionEnv`]).
+pub const SESSION_ENV_LEVEL: u32 = 97;
 
 /// The first level whose windows say that their user viewed them
 /// ([`Request::Viewed`]) and whose daemons tell who does

@@ -19,6 +19,8 @@
 //! `tern remote serve` ([`super::remote::connect`]), whose link reconnects
 //! by itself and reports how it is doing as [`Update::Link`].
 
+#[cfg(native)]
+use std::{collections::BTreeMap, thread, time::Instant};
 use std::{
 	collections::VecDeque,
 	io,
@@ -29,8 +31,6 @@ use std::{
 	},
 	time::Duration,
 };
-#[cfg(native)]
-use std::{thread, time::Instant};
 
 use bytes::Bytes;
 use flume::{Receiver, RecvTimeoutError, Sender};
@@ -46,6 +46,8 @@ use stencil_term::{
 	RelayedImage, Screen, Sight, Terminal,
 };
 
+#[cfg(target_os = "linux")]
+use super::identity::Method;
 #[cfg(unix)]
 use super::identity::PANE_SOCKET_ENV;
 #[cfg(native)]
@@ -1371,6 +1373,17 @@ impl Client {
 		if let Some(pid) = peer {
 			let _ = shared.daemon_pid.set(pid);
 		}
+		#[cfg(target_os = "linux")]
+		if matches!(kind, ClientKind::Window | ClientKind::Cli)
+			&& version >= wire::SESSION_ENV_LEVEL
+			&& identity.acting().method == Method::Local
+			&& Identity::from_env().is_none_or(|id| id.acting().method == Method::Local)
+		{
+			let vars = stencil_login::env::desktop_session();
+			if !vars.is_empty() {
+				shared.send(&Request::SessionEnv(vars));
+			}
+		}
 		tracing::debug!(id = conn, kind = ?kind, "daemon connection welcomed");
 		// Older daemons push every pane before switching to live traffic.
 		// Give each a full idle timeout, not the remainder of the hello.
@@ -2669,6 +2682,16 @@ impl Client {
 	pub(crate) fn set_plugin_locale(&self, locale: &stencil_i18n::Locale) {
 		if self.level() >= wire::PLUGIN_LOCALE_LEVEL {
 			self.shared.send(&Request::PluginLocale(locale.clone()));
+		}
+	}
+
+	/// Reports allowlisted graphical-session variables to a local daemon for
+	/// panes this client starts or restarts, if the daemon understands
+	/// [`Request::SessionEnv`].
+	#[cfg(native)]
+	pub fn set_session_env(&self, vars: BTreeMap<String, String>) {
+		if self.level() >= wire::SESSION_ENV_LEVEL {
+			self.shared.send(&Request::SessionEnv(vars));
 		}
 	}
 

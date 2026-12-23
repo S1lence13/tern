@@ -46,6 +46,7 @@ impl From<&Request> for pb::Request {
 			Request::CloseWindow => Kind::CloseWindow(request::CloseWindow {}),
 			Request::FollowViewers => Kind::FollowViewers(request::FollowViewers {}),
 			Request::Viewed => Kind::Viewed(request::Viewed {}),
+			Request::SessionEnv(vars) => Kind::SessionEnv(request::SessionEnv { vars: vars.clone() }),
 			Request::ListDir { id, path, depth, dirs_only } => {
 				let (depth, hidden) = match *depth {
 					Depth::Tree => (request::Depth::Tree, false),
@@ -381,6 +382,7 @@ impl TryFrom<pb::Request> for Request {
 			Kind::CloseWindow(_) => Self::CloseWindow,
 			Kind::FollowViewers(_) => Self::FollowViewers,
 			Kind::Viewed(_) => Self::Viewed,
+			Kind::SessionEnv(m) => Self::SessionEnv(m.vars),
 			Kind::ListDir(m) => Self::ListDir {
 				id:        m.id,
 				path:      m.path,

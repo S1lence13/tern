@@ -151,6 +151,11 @@ pub enum Request {
 	/// ([`VIEWERS_LEVEL`]), so another window of its key closing for good
 	/// ends nothing. Said once on each connection.
 	Viewed,
+	/// Allowlisted graphical-session variables of a local Linux client
+	/// ([`SESSION_ENV_LEVEL`]): applied only to panes started or restarted
+	/// for that local client when the daemon predates the compositor.
+	/// Ignored for remote clients and browser tabs.
+	SessionEnv(BTreeMap<String, String>),
 	/// List a directory on the daemon's machine; answered by
 	/// [`Reply::Dir`] batches carrying the same `id`.
 	ListDir {

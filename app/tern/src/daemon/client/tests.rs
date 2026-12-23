@@ -2400,3 +2400,20 @@ fn a_daemon_before_pushes_is_asked_nothing_and_a_reconnected_link_says_again_it_
 		Request::Presence { active: true },
 	]);
 }
+
+#[test]
+fn set_session_env_is_sent_only_to_daemons_at_session_env_level() {
+	let vars = BTreeMap::from([
+		(String::from("DISPLAY"), String::from(":0")),
+		(String::from("WAYLAND_DISPLAY"), String::from("wayland-0")),
+	]);
+	let (old, sent) = recording(wire::SESSION_ENV_LEVEL - 1, None);
+	drain(&sent);
+	old.set_session_env(vars.clone());
+	assert_eq!(drain(&sent), none());
+
+	let (client, sent) = recording(wire::SESSION_ENV_LEVEL, None);
+	drain(&sent);
+	client.set_session_env(vars.clone());
+	assert_eq!(drain(&sent), [Request::SessionEnv(vars)]);
+}

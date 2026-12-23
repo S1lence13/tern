@@ -600,6 +600,63 @@ fn a_wire_client_asking_for_every_window_is_welcomed_with_every_windows_sessions
 }
 
 #[test]
+fn a_browser_tab_cannot_inject_graphical_session_env_over_the_websocket() {
+	use std::collections::BTreeMap;
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let socket = dir.path().join("web-session-env.sock");
+	let mut cmd = Command::new(checkout::tern());
+	cmd.args(["daemon", "--socket"])
+		.arg(&socket)
+		.env("SHELL", "/bin/sh")
+		.env_remove("DISPLAY")
+		.env_remove("WAYLAND_DISPLAY");
+	let d = Daemon { child: cmd.spawn().expect("daemon starts"), socket };
+	let _window = connect(&d.socket);
+	let w = web(&d.socket);
+	let mut browser = tab(&w.addr);
+	let Reply::Welcome { ids, .. } = browser.next_reply() else {
+		panic!("the daemon welcomes the browser first");
+	};
+	browser.send_wire(&Request::SessionEnv(BTreeMap::from([
+		(String::from("DISPLAY"), String::from(":77")),
+		(String::from("WAYLAND_DISPLAY"), String::from("wayland-77")),
+	])));
+	let out = dir.path().join("web-pane.env");
+	let script = format!(
+		"printf 'DISPLAY=%s\\nWAYLAND_DISPLAY=%s\\nDONE\\n' \"${{DISPLAY:-}}\" \
+		 \"${{WAYLAND_DISPLAY:-}}\" > '{}'",
+		out.display()
+	);
+	browser.send_wire(&Request::Spawn(Spawn {
+		pane:      ids + 1,
+		cwd:       dir.path().to_string_lossy().into_owned(),
+		program:   String::from("/bin/sh"),
+		args:      vec![String::from("-c"), script],
+		cols:      80,
+		rows:      24,
+		theme:     None,
+		keep_open: false,
+		prompt:    None,
+		plugin:    None,
+		limits:    None,
+		reopens:   None,
+	}));
+	let deadline = Instant::now() + Duration::from_secs(10);
+	let env = loop {
+		if let Ok(text) = std::fs::read_to_string(&out)
+			&& text.contains("DONE\n")
+		{
+			break text;
+		}
+		assert!(Instant::now() < deadline, "browser-spawned pane never wrote env output");
+		thread::sleep(Duration::from_millis(20));
+	};
+	assert!(env.contains("DISPLAY=\n"), "browser injected DISPLAY: {env}");
+	assert!(env.contains("WAYLAND_DISPLAY=\n"), "browser injected WAYLAND_DISPLAY: {env}");
+}
+
+#[test]
 fn a_profile_session_over_the_websocket_reaches_the_daemon() {
 	use tern::daemon::profile::{Key, ProfileReply, ProfileRequest};
 
