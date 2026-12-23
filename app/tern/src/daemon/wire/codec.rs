@@ -6,7 +6,7 @@ impl From<&Request> for pb::Request {
 	fn from(request: &Request) -> Self {
 		use request::Kind;
 		let kind = match request {
-			Request::Hello { version, identity, kind, window, fresh, every } => {
+			Request::Hello { version, identity, kind, window, fresh, every, native } => {
 				Kind::Hello(request::Hello {
 					version:  *version,
 					identity: identity.as_ref().map(pb::Identity::from),
@@ -14,6 +14,7 @@ impl From<&Request> for pb::Request {
 					window:   window.clone(),
 					fresh:    *fresh,
 					every:    *every,
+					native:   *native,
 				})
 			},
 			Request::Spawn(spawn) => Kind::Spawn(pb::Spawn::from(spawn)),
@@ -357,6 +358,7 @@ impl TryFrom<pb::Request> for Request {
 				window:   m.window,
 				fresh:    m.fresh,
 				every:    m.every,
+				native:   m.native,
 			},
 			Kind::Spawn(m) => Self::Spawn(m.try_into()?),
 			Kind::RestartPane(m) => Self::RestartPane {

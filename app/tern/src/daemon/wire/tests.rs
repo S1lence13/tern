@@ -83,6 +83,7 @@ fn every_message_round_trips_through_a_frame() {
 		window: window.to_owned(),
 		fresh: false,
 		every: false,
+		native: false,
 	};
 	let requests = vec![
 		hello(None, ClientKind::Window, ""),
@@ -94,6 +95,7 @@ fn every_message_round_trips_through_a_frame() {
 			window:   String::new(),
 			fresh:    true,
 			every:    false,
+			native:   true,
 		},
 		Request::Hello {
 			version:  VERSION,
@@ -102,6 +104,7 @@ fn every_message_round_trips_through_a_frame() {
 			window:   String::new(),
 			fresh:    false,
 			every:    true,
+			native:   false,
 		},
 		hello(Some(chain.clone()), ClientKind::Cli, ""),
 		hello(Some(chain.clone()), ClientKind::Cli, "3"),
@@ -966,6 +969,7 @@ fn a_hello_written_by_hand_as_raw_protobuf_decodes() {
 			window:   String::new(),
 			fresh:    false,
 			every:    false,
+			native:   false,
 		})
 	);
 }
@@ -1265,6 +1269,7 @@ fn unknown_kinds_and_values_are_a_newer_peers_and_garbage_is_malformed() {
 			window:   String::new(),
 			fresh:    false,
 			every:    false,
+			native:   false,
 		})),
 	};
 	assert_eq!(Request::decode(newer.encode_to_vec().into()), Err(DecodeError::Unknown));

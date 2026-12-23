@@ -57,7 +57,7 @@ impl Daemon {
 		spawn: &Spawn,
 		identity: Identity,
 		window: String,
-		session_env: &[(String, String)],
+		session_env: Option<&[(String, String)]>,
 	) -> Result<(), String> {
 		let Some(mut reopened) = self.take_reopened(spawn) else {
 			return self.start_with(spawn, identity, window, None, session_env);

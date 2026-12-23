@@ -211,9 +211,9 @@ use super::*;
 /// as it closes for good, and windows hear who does
 /// ([`Request::FollowViewers`], [`Request::Viewed`], [`Reply::Viewers`],
 /// [`VIEWERS_LEVEL`]).
-/// 97: local Linux clients report their allowlisted graphical-session
-/// environment for panes they start ([`Request::SessionEnv`],
-/// [`SESSION_ENV_LEVEL`]).
+/// 97: direct native local clients mark their hello (`Hello.native`) and on
+/// Linux report their allowlisted graphical-session environment for panes they
+/// start ([`Request::SessionEnv`], [`SESSION_ENV_LEVEL`]).
 ///
 /// Bumped when a message, a field or a value is added, or a peer starts
 /// relying on new behavior, never a gate: peers of different levels serve

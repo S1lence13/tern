@@ -2428,6 +2428,7 @@ impl Daemon {
 					window:   String::new(),
 					fresh:    false,
 					every:    false,
+					native:   false,
 				};
 				self.request(id, hello);
 			},
@@ -2536,7 +2537,7 @@ impl Daemon {
 		#[cfg(hosts)]
 		self.push_heard(from, Instant::now());
 		match request {
-			Request::Hello { version, identity, kind, window, fresh, every } => {
+			Request::Hello { version, identity, kind, window, fresh, every, native } => {
 				// Only a window shows every window, its own key where what it
 				// starts begins (a window's: its panes show there).
 				let every = every && kind.is_window();
@@ -2546,7 +2547,7 @@ impl Daemon {
 					false => self.claim(window, fresh, identity.is_some(), kind),
 				};
 				let asked = KeyState { window, every, ..KeyState::default() };
-				self.hello(from, version, identity, kind, asked, fresh);
+				self.hello(from, version, identity, kind, asked, fresh, native);
 				#[cfg(hosts)]
 				self.refresh_board_targets();
 				// A window too old for the agents tray or the job lines takes them
@@ -2733,13 +2734,14 @@ impl Daemon {
 				self.tell_viewers();
 			},
 			Request::SessionEnv(vars) => {
-				if let Some(client) = self.clients.get_mut(&from)
-					&& matches!(client.conn.kind, ClientKind::Window | ClientKind::Cli)
-					&& client.conn.identity.acting().method == super::identity::Method::Local
+				if self.is_native_local(from)
+					&& let Some(client) = self.clients.get_mut(&from)
 				{
-					client.conn.session_env = stencil_login::env::filter_desktop_session(vars)
-						.into_iter()
-						.collect();
+					client.conn.session_env = Some(
+						stencil_login::env::filter_desktop_session(vars)
+							.into_iter()
+							.collect(),
+					);
 				}
 			},
 			Request::Focus => {
@@ -3363,6 +3365,7 @@ impl Daemon {
 		kind: ClientKind,
 		mut key: KeyState,
 		fresh: bool,
+		native: bool,
 	) {
 		// Only the network service says who connects; a local connection
 		// cannot pass for a remote one.
@@ -3371,6 +3374,8 @@ impl Daemon {
 			(false, ClientKind::Remote) => ClientKind::Window,
 			(false, kind) => kind,
 		};
+		let native =
+			native && identity.is_none() && matches!(kind, ClientKind::Window | ClientKind::Cli);
 		if kind == ClientKind::Tray {
 			self.replace_tray(id);
 		} else {
@@ -3413,6 +3418,12 @@ impl Daemon {
 		let Some(client) = self.clients.get_mut(&id) else {
 			return;
 		};
+		if !client.conn.ready {
+			client.conn.native = native;
+		} else if !native {
+			client.conn.native = false;
+			client.conn.session_env = None;
+		}
 		client.conn.kind = kind;
 		if let Some(identity) = identity {
 			client.conn.identity = identity;
@@ -3646,7 +3657,7 @@ impl Daemon {
 		let window = current.map_or_else(|| self.window_of(from), |p| p.window.clone());
 		let replacing_block =
 			(restart && current.is_some() && spawn.plugin.is_some()).then(|| window.clone());
-		match self.start_reopened(spawn, identity, window, &session_env) {
+		match self.start_reopened(spawn, identity, window, session_env.as_deref()) {
 			Ok(()) => self.started(spawn.pane, from, skip, restart_id),
 			Err(error) => {
 				tracing::error!(id = spawn.pane, error = %error, "cannot spawn pane process");
@@ -4104,27 +4115,35 @@ impl Daemon {
 		}
 	}
 
-	/// Allowlisted graphical-session variables for a pane started or
-	/// restarted by client `from`: the client's own (only for local
-	/// connections; remote clients never receive any), falling back on a
-	/// local restart to the pane's existing session environment when the
-	/// requester reported none (e.g. a local CLI script).
-	fn client_session_env(&self, from: u64, existing: Option<u64>) -> Vec<(String, String)> {
-		let Some(client) = self.clients.get(&from) else {
-			return Vec::new();
-		};
-		if !matches!(client.conn.kind, ClientKind::Window | ClientKind::Cli)
-			|| client.conn.identity.acting().method != super::identity::Method::Local
-		{
-			return Vec::new();
+	/// Whether client `from` is a verified direct native local client (not a
+	/// browser tab over `tern web serve`, legacy relay, remote host, or tray).
+	pub(super) fn is_native_local(&self, from: u64) -> bool {
+		self.clients.get(&from).is_some_and(|client| {
+			client.conn.native
+				&& matches!(client.conn.kind, ClientKind::Window | ClientKind::Cli)
+				&& client.conn.identity.acting().method == super::identity::Method::Local
+		})
+	}
+
+	/// Authoritative graphical-session snapshot for a pane started or
+	/// restarted by client `from`: only verified native local clients
+	/// (`Hello.native`) may supply or reuse one, falling back on a native
+	/// restart to the pane's existing snapshot when the caller reported none
+	/// (e.g. a local CLI run outside a desktop session).
+	fn client_session_env(&self, from: u64, existing: Option<u64>) -> Option<Vec<(String, String)>> {
+		if !self.is_native_local(from) {
+			return None;
 		}
-		if !client.conn.session_env.is_empty() {
-			return client.conn.session_env.clone();
+		if let Some(env) = self
+			.clients
+			.get(&from)
+			.and_then(|c| c.conn.session_env.as_ref())
+		{
+			return Some(env.clone());
 		}
 		existing
 			.and_then(|pane| self.panes.get(&pane))
-			.map(|pane| pane.session_env.clone())
-			.unwrap_or_default()
+			.and_then(|pane| pane.session_env.clone())
 	}
 
 	/// Starts `spawn`'s program as pane `spawn.pane` of window key
@@ -4138,12 +4157,12 @@ impl Daemon {
 	/// When the block type is unknown here, or the pseudoterminal or the
 	/// program cannot start.
 	fn start(&mut self, spawn: &Spawn, identity: Identity, window: String) -> Result<(), String> {
-		self.start_with(spawn, identity, window, None, &[])
+		self.start_with(spawn, identity, window, None, None)
 	}
 
 	/// Like [`Self::start`], optionally passing a private one-time
 	/// `TERN_RESUME_FILE` for a restored shell pane to execute at its first
-	/// prompt and allowlisted local graphical-session variables
+	/// prompt and an authoritative local graphical-session snapshot
 	/// (`session_env`).
 	fn start_with(
 		&mut self,
@@ -4151,7 +4170,7 @@ impl Daemon {
 		identity: Identity,
 		window: String,
 		resume_file: Option<&Path>,
-		session_env: &[(String, String)],
+		session_env: Option<&[(String, String)]>,
 	) -> Result<(), String> {
 		let _span = tracing::debug_span!("pane_spawn", id = spawn.pane).entered();
 		let instance = self.panes.get(&spawn.pane).map_or(1, |p| p.instance + 1);
@@ -4162,11 +4181,8 @@ impl Daemon {
 			}
 			return self.start_block(spawn, launch, identity, window, instance);
 		}
-		let local_session_env = if identity.acting().method == super::identity::Method::Local {
-			session_env
-		} else {
-			&[]
-		};
+		let local_session_env =
+			session_env.filter(|_| identity.acting().method == super::identity::Method::Local);
 		let Spawned { term, program, args, cwd } =
 			self.spawn_term(spawn, &identity, &window, resume_file, &[], local_session_env)?;
 		tracing::debug!(
@@ -4218,7 +4234,7 @@ impl Daemon {
 			keep_awake: false,
 			instance,
 			last_cpu: None,
-			session_env: local_session_env.to_vec(),
+			session_env: local_session_env.map(<[_]>::to_vec),
 		});
 		self.prompt_open(spawn.pane);
 		self.sync_panes();
@@ -4228,9 +4244,10 @@ impl Daemon {
 	/// Starts `spawn`'s program (not a plugin block) for `identity` in
 	/// window key `window` on a terminal of its own, its output waking the
 	/// loop for its pane: with the one-time `resume_file`, `extra_env`, and
-	/// allowlisted local graphical-session variables (`session_env`, ignored
-	/// for non-local identities) set. The program, arguments and directory it
-	/// started with come back with it.
+	/// optional authoritative local graphical-session snapshot (`session_env`,
+	/// ignored for non-local identities). When `session_env` is `Some`, all
+	/// desktop-session-owned keys from the daemon's base environment are
+	/// replaced by the snapshot.
 	fn spawn_term(
 		&mut self,
 		spawn: &Spawn,
@@ -4238,7 +4255,7 @@ impl Daemon {
 		window: &str,
 		resume_file: Option<&Path>,
 		extra_env: &[(String, String)],
-		session_env: &[(String, String)],
+		session_env: Option<&[(String, String)]>,
 	) -> Result<Spawned, String> {
 		let settings = Settings::load();
 		let (mut program, mut args) = if spawn.program.is_empty() {
@@ -4305,17 +4322,16 @@ impl Daemon {
 			.collect();
 		let base_env = match (
 			stencil_login::env::pane(&program, &argv),
-			!session_env.is_empty() && identity.acting().method == super::identity::Method::Local,
+			session_env.filter(|_| identity.acting().method == super::identity::Method::Local),
 		) {
-			(Some(base), true) => {
+			(Some(base), Some(snapshot)) => {
 				let mut merged = base.into_owned();
-				for (key, value) in session_env {
-					if let Some(entry) = merged.iter_mut().find(|(existing, _)| existing == key) {
-						entry.1.clone_from(value);
-					} else {
-						merged.push((key.clone(), value.clone()));
-					}
-				}
+				// An authoritative client snapshot owns every desktop-session
+				// key, so stale keys from an earlier daemon session (for
+				// example X11 DISPLAY/XAUTHORITY under Wayland-only) are
+				// dropped rather than merged in.
+				merged.retain(|(key, _)| !stencil_login::env::is_desktop_session(key));
+				merged.extend(snapshot.iter().cloned());
 				Some(std::borrow::Cow::Owned(merged))
 			},
 			(base, _) => base,

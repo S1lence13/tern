@@ -19,8 +19,6 @@
 //! `tern remote serve` ([`super::remote::connect`]), whose link reconnects
 //! by itself and reports how it is doing as [`Update::Link`].
 
-#[cfg(native)]
-use std::{collections::BTreeMap, thread, time::Instant};
 use std::{
 	collections::VecDeque,
 	io,
@@ -31,6 +29,8 @@ use std::{
 	},
 	time::Duration,
 };
+#[cfg(native)]
+use std::{thread, time::Instant};
 
 use bytes::Bytes;
 use flume::{Receiver, RecvTimeoutError, Sender};
@@ -46,7 +46,7 @@ use stencil_term::{
 	RelayedImage, Screen, Sight, Terminal,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(native)]
 use super::identity::Method;
 #[cfg(unix)]
 use super::identity::PANE_SOCKET_ENV;
@@ -884,7 +884,7 @@ impl Client {
 		let mut wait = handshake;
 		loop {
 			let stream = transport::connect(socket)?;
-			match Self::handshake(stream, ClientKind::Window, window, attach, wait) {
+			match Self::handshake(stream, ClientKind::Window, window, attach, wait, true) {
 				Err(error)
 					if error.get_ref().is_some_and(|e| e.is::<Stale>()) && Instant::now() < deadline =>
 				{
@@ -1288,6 +1288,28 @@ impl Client {
 		Self::over(transport::connect(socket)?, kind, window)
 	}
 
+	/// Like [`Client::connect_as`], opting into native local provenance and
+	/// (on Linux) graphical-session environment forwarding: for actual local
+	/// CLI entry points, never browser relays or remote proxies.
+	///
+	/// # Errors
+	/// As [`Client::connect_as`].
+	#[cfg(native)]
+	pub(in crate::daemon) fn connect_native(
+		socket: &Path,
+		kind: ClientKind,
+		window: &str,
+	) -> io::Result<(Self, Welcome)> {
+		let _span = tracing::debug_span!(
+			"daemon_connect",
+			path = %socket.display(),
+			kind = ?kind,
+			native = true
+		)
+		.entered();
+		Self::handshake(transport::connect(socket)?, kind, window, Attach::Restore, HANDSHAKE, true)
+	}
+
 	/// [`Client::connect_as`] over `stream`, already connected to the
 	/// daemon (the network service's login helper checks whose daemon it is
 	/// first).
@@ -1300,11 +1322,12 @@ impl Client {
 		kind: ClientKind,
 		window: &str,
 	) -> io::Result<(Self, Welcome)> {
-		Self::handshake(stream, kind, window, Attach::Restore, HANDSHAKE)
+		Self::handshake(stream, kind, window, Attach::Restore, HANDSHAKE, false)
 	}
 
-	/// [`Client::over`], taking the key as `attach` says and giving the
-	/// daemon `wait` to welcome it.
+	/// [`Client::over`], taking the key as `attach` says, giving the daemon
+	/// `wait` to welcome it, and marking the connection as `native` only when
+	/// opted in by a direct native window or local CLI entry point.
 	#[cfg(native)]
 	fn handshake(
 		mut stream: Stream,
@@ -1312,9 +1335,13 @@ impl Client {
 		window: &str,
 		attach: Attach,
 		wait: Duration,
+		native: bool,
 	) -> io::Result<(Self, Welcome)> {
 		// Asked now: macOS no longer says once a refusing daemon hangs up.
 		let peer = transport::peer_pid(&stream).ok();
+		let native = native
+			&& matches!(kind, ClientKind::Window | ClientKind::Cli)
+			&& Identity::from_env().is_none_or(|id| id.acting().method == Method::Local);
 		timeout(stream.set_write_timeout(Some(wait)))?;
 		wire::write_frame(
 			&mut stream,
@@ -1325,6 +1352,7 @@ impl Client {
 				window: window.to_owned(),
 				fresh: attach == Attach::Fresh,
 				every: false,
+				native,
 			}
 			.frame()?,
 		)?;
@@ -1374,13 +1402,9 @@ impl Client {
 			let _ = shared.daemon_pid.set(pid);
 		}
 		#[cfg(target_os = "linux")]
-		if matches!(kind, ClientKind::Window | ClientKind::Cli)
-			&& version >= wire::SESSION_ENV_LEVEL
-			&& identity.acting().method == Method::Local
-			&& Identity::from_env().is_none_or(|id| id.acting().method == Method::Local)
-		{
+		if native && version >= wire::SESSION_ENV_LEVEL && identity.acting().method == Method::Local {
 			let vars = stencil_login::env::desktop_session();
-			if !vars.is_empty() {
+			if kind == ClientKind::Window || !vars.is_empty() {
 				shared.send(&Request::SessionEnv(vars));
 			}
 		}
@@ -2682,16 +2706,6 @@ impl Client {
 	pub(crate) fn set_plugin_locale(&self, locale: &stencil_i18n::Locale) {
 		if self.level() >= wire::PLUGIN_LOCALE_LEVEL {
 			self.shared.send(&Request::PluginLocale(locale.clone()));
-		}
-	}
-
-	/// Reports allowlisted graphical-session variables to a local daemon for
-	/// panes this client starts or restarts, if the daemon understands
-	/// [`Request::SessionEnv`].
-	#[cfg(native)]
-	pub fn set_session_env(&self, vars: BTreeMap<String, String>) {
-		if self.level() >= wire::SESSION_ENV_LEVEL {
-			self.shared.send(&Request::SessionEnv(vars));
 		}
 	}
 

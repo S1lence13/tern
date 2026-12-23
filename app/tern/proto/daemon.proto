@@ -275,6 +275,12 @@ message Request {
     // every window key's panes, and its edits go back into each key's
     // structure. An older daemon skips it and shows the window `window`.
     bool every = 6;
+    // True only for a direct native local client (a desktop window or local
+    // CLI, never a browser tab through `tern web serve` or a remote host;
+    // level 97). Older web relays (`< 97`) re-encode `Hello` without this
+    // field so it reads as false on a level-97 daemon and cannot present
+    // native provenance for `SessionEnv` or pane env reuse.
+    bool native = 7;
   }
   // Input for a pane's program.
   message Input {

@@ -2111,9 +2111,10 @@ const GUI_ENV_SOCKET: &str = "TERN_TEST_GUI_ENV_SOCKET";
 #[cfg(target_os = "linux")]
 const GUI_ENV_OUT: &str = "TERN_TEST_GUI_ENV_OUT";
 
-/// Connects to [`GUI_ENV_SOCKET`] as a normal local window client (so
-/// `Client::handshake` captures its Linux graphical-session environment) and
-/// spawns a pane that writes its inherited variables to [`GUI_ENV_OUT`].
+/// Connects to [`GUI_ENV_SOCKET`] as a direct native window client
+/// (`Client::connect_window`, which marks `Hello.native` and forwards Linux
+/// graphical-session env) and spawns a pane that writes its inherited
+/// variables to [`GUI_ENV_OUT`].
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "child of local_pane_gets_graphical_session_env_when_daemon_predates_compositor"]
@@ -2124,16 +2125,18 @@ fn local_gui_client_child() {
 	let Some(out) = std::env::var_os(GUI_ENV_OUT).map(PathBuf::from) else {
 		return;
 	};
-	let (client, welcome) = connect(&socket);
+	let (client, welcome) =
+		Client::connect_window(&socket, "", tern::daemon::client::Attach::Restore)
+			.expect("connect native window");
 	let id = welcome.ids + 1;
 	let script = format!(
 		concat!(
 			"printf 'DISPLAY=%s\\nWAYLAND_DISPLAY=%s\\nXAUTHORITY=%s\\n",
-			"XDG_SESSION_TYPE=%s\\nDBUS=%s\\nHYPR=%s\\nBAD=%s\\nDONE\\n' ",
+			"XDG_SESSION_TYPE=%s\\nDBUS=%s\\nHYPR=%s\\nI3=%s\\nBAD=%s\\nDONE\\n' ",
 			"\"${{DISPLAY:-}}\" \"${{WAYLAND_DISPLAY:-}}\" \"${{XAUTHORITY:-}}\" ",
 			"\"${{XDG_SESSION_TYPE:-}}\" \"${{DBUS_SESSION_BUS_ADDRESS:-}}\" ",
-			"\"${{HYPRLAND_INSTANCE_SIGNATURE:-}}\" \"${{TERN_DISALLOWED_GUI_ENV:-}}\" > '{}'; sleep \
-			 5"
+			"\"${{HYPRLAND_INSTANCE_SIGNATURE:-}}\" \"${{I3SOCK:-}}\" ",
+			"\"${{TERN_DISALLOWED_GUI_ENV:-}}\" > '{}'; sleep 5"
 		),
 		out.display()
 	);
@@ -2187,7 +2190,7 @@ fn local_pane_gets_graphical_session_env_when_daemon_predates_compositor() {
 	probe.detach();
 
 	// 1. A local GUI window client connects with Linux graphical-session vars
-	//    via the real `Client::handshake` path and spawns a local pane.
+	//    via the real `Client::connect_window` path and spawns a local pane.
 	let local_out = dir.path().join("local-pane.env");
 	let status = Command::new(std::env::current_exe().expect("test binary"))
 		.args(["daemon::local_gui_client_child", "--exact", "--ignored", "--nocapture"])
@@ -2217,14 +2220,29 @@ fn local_pane_gets_graphical_session_env_when_daemon_predates_compositor() {
 	assert!(local_env.contains("HYPR=hypr-test-sig\n"), "{local_env}");
 	assert!(local_env.contains("BAD=\n"), "disallowed env leaked into local pane: {local_env}");
 
-	// 2. While another local window with graphical env is attached, a remote
-	//    client on the same daemon must never receive any local GUI env (even if
-	//    it attempts to send `Request::SessionEnv`).
-	let (local_win, _) = connect(&socket);
-	local_win.set_session_env(BTreeMap::from([
+	// 2. While another native local window with graphical env is attached, a
+	//    remote client on the same daemon must never receive any local GUI env
+	//    (even if it attempts to send `Request::SessionEnv`).
+	let mut native_stream =
+		std::os::unix::net::UnixStream::connect(&socket).expect("native connects");
+	let native_hello = wire::Request::Hello {
+		version:  wire::VERSION,
+		identity: None,
+		kind:     ClientKind::Window,
+		window:   String::from("local-2"),
+		fresh:    false,
+		every:    false,
+		native:   true,
+	};
+	wire::write_frame(&mut native_stream, &native_hello.frame().expect("hello frame"))
+		.expect("send native hello");
+	let _ = wire::read_frame(&mut native_stream).expect("native welcome");
+	let native_env = wire::Request::SessionEnv(BTreeMap::from([
 		(String::from("DISPLAY"), String::from(":43")),
 		(String::from("WAYLAND_DISPLAY"), String::from("wayland-43")),
 	]));
+	wire::write_frame(&mut native_stream, &native_env.frame().expect("session_env frame"))
+		.expect("send native session_env");
 
 	let mut stream = std::os::unix::net::UnixStream::connect(&socket).expect("remote connects");
 	let remote_id = Identity::chain(
@@ -2238,6 +2256,7 @@ fn local_pane_gets_graphical_session_env_when_daemon_predates_compositor() {
 		window:   String::from("remote"),
 		fresh:    false,
 		every:    false,
+		native:   false,
 	};
 	wire::write_frame(&mut stream, &hello.frame().expect("hello frame")).expect("send hello");
 	let welcome_frame = wire::read_frame(&mut stream).expect("welcome frame");
@@ -2290,5 +2309,51 @@ fn local_pane_gets_graphical_session_env_when_daemon_predates_compositor() {
 	assert!(remote_env.contains("DBUS=\n"), "DBUS leaked to remote pane: {remote_env}");
 	assert!(remote_env.contains("HYPR=\n"), "HYPR leaked to remote pane: {remote_env}");
 
-	local_win.detach();
+	drop(native_stream);
+}
+
+/// When a daemon inherited stale X11 session variables from an earlier session,
+/// a Wayland-only native window replaces all desktop-session keys instead of
+/// mixing stale `DISPLAY`/`XAUTHORITY`/`I3SOCK` into its panes.
+#[cfg(target_os = "linux")]
+#[test]
+fn wayland_only_native_window_replaces_stale_x11_daemon_session_env() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let socket = dir.path().join("gui-env-replace.sock");
+	let mut cmd = Command::new(checkout::tern());
+	cmd.args(["daemon", "--socket"])
+		.arg(&socket)
+		.env("SHELL", "/bin/sh")
+		.env("DISPLAY", ":0")
+		.env("XAUTHORITY", "/tmp/stale-xauth")
+		.env("I3SOCK", "/tmp/stale-i3.sock")
+		.env("XDG_SESSION_TYPE", "x11")
+		.env_remove("WAYLAND_DISPLAY");
+	let _daemon = Daemon { child: cmd.spawn().expect("daemon starts"), socket: socket.clone() };
+
+	let (probe, _) = connect_cli(&socket);
+	probe.detach();
+
+	let out = dir.path().join("wayland-only.env");
+	let status = Command::new(std::env::current_exe().expect("test binary"))
+		.args(["daemon::local_gui_client_child", "--exact", "--ignored", "--nocapture"])
+		.env(GUI_ENV_SOCKET, &socket)
+		.env(GUI_ENV_OUT, &out)
+		.env("WAYLAND_DISPLAY", "wayland-only-1")
+		.env("XDG_SESSION_TYPE", "wayland")
+		.env_remove("DISPLAY")
+		.env_remove("XAUTHORITY")
+		.env_remove("I3SOCK")
+		.env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+		.env_remove("TERN_IDENTITY")
+		.status()
+		.expect("wayland child runs");
+	assert!(status.success(), "wayland child failed: {status}");
+
+	let env = std::fs::read_to_string(&out).expect("wayland pane env");
+	assert!(env.contains("WAYLAND_DISPLAY=wayland-only-1\n"), "{env}");
+	assert!(env.contains("XDG_SESSION_TYPE=wayland\n"), "{env}");
+	assert!(env.contains("DISPLAY=\n"), "stale X11 DISPLAY leaked: {env}");
+	assert!(env.contains("XAUTHORITY=\n"), "stale X11 XAUTHORITY leaked: {env}");
+	assert!(env.contains("I3=\n"), "stale X11 I3SOCK leaked: {env}");
 }

@@ -74,9 +74,13 @@ pub(super) struct Conn {
 	/// only its welcome and their answers, through [`Self::frame`] (forks
 	/// through [`json::fork_answer`]).
 	pub(super) json:        bool,
-	/// Allowlisted graphical-session variables reported by this local client
-	/// ([`Request::SessionEnv`]); always empty for remote clients.
-	pub(super) session_env: Vec<(String, String)>,
+	/// True only for a direct native local client (`Hello.native`, local
+	/// `Window`/`Cli`, never a web relay or remote host).
+	pub(super) native:      bool,
+	/// Authoritative allowlisted graphical-session snapshot reported by this
+	/// native local client ([`Request::SessionEnv`]); `None` when none was
+	/// reported or for non-native clients.
+	pub(super) session_env: Option<Vec<(String, String)>>,
 }
 
 /// A connection's window key: which it shows, its id block and the
@@ -488,7 +492,8 @@ impl Client {
 				since: 0,
 				pid,
 				json: false,
-				session_env: Vec::new(),
+				native: false,
+				session_env: None,
 			},
 			events:             Events::NONE,
 			sessions:           Sessions::default(),

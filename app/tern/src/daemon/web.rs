@@ -1240,6 +1240,7 @@ async fn forward(
 					window,
 					fresh,
 					every,
+					native: false,
 				};
 				wire::write_frame_async(daemon, &hello.frame()?).await?;
 			},
