@@ -2206,6 +2206,8 @@ fn remote_pair_addr_flag_advertises_explicit_addresses_and_pairs_directly() {
 		&["--addr", "[2001:db8::10]"][..],
 		&["--addr", "192.0.2.10:0"][..],
 		&["--addr", "0.0.0.0:8376"][..],
+		&["--addr", "[::ffff:0.0.0.0]:8376"][..],
+		&["--addr", "[fe80::1%3]:8376"][..],
 		&[
 			"--addr",
 			"192.0.2.1:8376",
@@ -2235,60 +2237,42 @@ fn remote_pair_addr_flag_advertises_explicit_addresses_and_pairs_directly() {
 		assert!(!config_dir.join(pair::OFFERS).exists(), "{bad:?} minted an offer");
 	}
 
-	// End-to-end on Linux against a real `tern remote serve --user`: explicit
-	// `--addr` values replace automatic discovery in order while keeping the
-	// endpoint id for relay fallback, and the emitted URI pairs directly.
-	#[cfg(target_os = "linux")]
-	{
-		use std::net::SocketAddr;
-		let phone_key = dir.join("id_phone");
-		let _phone = key(&phone_key);
-		authorize(&dir, &[]);
-		let server = serve(&dir, 0);
-		let run_dir = dir.join("run");
-		std::fs::create_dir_all(&run_dir).expect("run dir");
-		let primary = SocketAddr::from(([127, 0, 0, 1], server.port));
-		let secondary: SocketAddr = "[2001:db8::10]:9000".parse().unwrap();
+	// End-to-end against an isolated `tern remote serve --user`: mint through
+	// `pair::code` with explicit addresses (avoiding host service discovery),
+	// verify the emitted link keeps the supplied order and endpoint id, and
+	// pair directly via `link.addrs[0]` with the one-time secret.
+	let phone_key = dir.join("id_phone");
+	let _phone = key(&phone_key);
+	authorize(&dir, &[]);
+	let server = serve(&dir, 0);
+	let primary = std::net::SocketAddr::from(([127, 0, 0, 1], server.port));
+	let secondary: std::net::SocketAddr = "[2001:db8::10]:9000".parse().unwrap();
 
-		let out = Command::new(checkout::tern())
-			.args(["remote", "pair", "--addr", &primary.to_string(), &format!("--addr={secondary}")])
-			.env("TERN_CONFIG_DIR", &config_dir)
-			.env("XDG_RUNTIME_DIR", &run_dir)
-			.output()
-			.expect("run tern remote pair");
-		assert!(
-			out.status.success(),
-			"stdout: {}\nstderr: {}",
-			String::from_utf8_lossy(&out.stdout),
-			String::from_utf8_lossy(&out.stderr)
-		);
-		let stdout = String::from_utf8_lossy(&out.stdout);
-		let url = stdout
-			.lines()
-			.find(|line| pair::is_pair_link(line))
-			.unwrap_or_else(|| panic!("no pairing link in stdout: {stdout}"));
-		assert!(
-			url.contains(&format!(
-				"&addr=127.0.0.1%3A{}&alt=%5B2001%3Adb8%3A%3A10%5D%3A9000",
-				server.port
-			)),
-			"{url}"
-		);
-		let link = pair::Link::parse(url).expect("valid pairing link");
-		assert_eq!(link.addrs, vec![primary, secondary]);
-		assert_eq!(link.id.to_string(), server.endpoint_id);
-		assert_eq!(link.fingerprint, server.fingerprint);
+	let (minted, _) =
+		pair::code(&config_dir, jiff::Timestamp::now().as_second(), vec![primary, secondary])
+			.expect("mint pairing code with explicit addrs");
+	let url = minted.to_url();
+	assert!(
+		url.contains(&format!(
+			"&addr=127.0.0.1%3A{}&alt=%5B2001%3Adb8%3A%3A10%5D%3A9000",
+			server.port
+		)),
+		"{url}"
+	);
+	let link = pair::Link::parse(&url).expect("valid pairing link");
+	assert_eq!(link.addrs, vec![primary, secondary]);
+	assert_eq!(link.id.to_string(), server.endpoint_id);
+	assert_eq!(link.fingerprint, server.fingerprint);
 
-		// Pin the fingerprint from the link and pair directly via `link.addrs[0]`
-		// using the one-time secret (the phone key was not pre-authorized).
-		let direct = link.addr_specs().next().expect("primary direct spec");
-		KnownHosts::at(dir.join("known_hosts"))
-			.trust(&direct.authority(), &link.fingerprint)
-			.expect("pin host key");
-		let mut opts = options(&dir, &phone_key);
-		opts.pair = Some(link.secret);
-		let (client, _welcome) =
-			connect_with(&direct, &opts).expect("pair directly over advertised --addr");
-		client.detach();
-	}
+	// Pin the fingerprint from the link and pair directly via `link.addrs[0]`
+	// using the one-time secret (the phone key was not pre-authorized).
+	let direct = link.addr_specs().next().expect("primary direct spec");
+	KnownHosts::at(dir.join("known_hosts"))
+		.trust(&direct.authority(), &link.fingerprint)
+		.expect("pin host key");
+	let mut opts = options(&dir, &phone_key);
+	opts.pair = Some(link.secret);
+	let (client, _welcome) =
+		connect_with(&direct, &opts).expect("pair directly over advertised --addr");
+	client.detach();
 }

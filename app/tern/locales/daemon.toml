@@ -26224,7 +26224,7 @@ zh-Hant = "用法：tern remote pair [--addr IP:PORT]..."
 en = "{arg} needs a value"
 
 [daemon.remote_pair.bad_addr]
-en = "--addr {addr}: expected IP:PORT with a non-zero port (for example 192.0.2.10:8376 or [2001:db8::10]:8376)"
+en = "--addr {addr}: expected a reachable IP:PORT with a non-zero port, not 0.0.0.0 or :: (for example 192.0.2.10:8376 or [2001:db8::10]:8376)"
 
 [daemon.remote_pair.too_many_addrs]
 en = "at most {max} --addr values may be given"

@@ -10,9 +10,11 @@
 //! [`MAX_OFFERS`] live. The window shows the secret in a
 //! [`Link`] as a QR code; the phone's camera opens it in Tern, which pins
 //! the host key the link names (no trust-on-first-use question) for its
-//! endpoint id and for the host's address on each private network it is on
-//! ([`network_addrs`]), saves the host by its endpoint id and connects with
-//! the secret in its hello, by whichever of those ways answers first. The
+//! endpoint id and for the host's direct addresses — either its address on
+//! each private network it is on ([`network_addrs`]) or explicit addresses
+//! given with `--addr` in the order given — saves the host by its endpoint
+//! id and connects with the secret in its hello, by whichever of those ways
+//! answers first. The
 //! user's own service ([`admit`]) takes the offer off the file — once, and
 //! only before it expires — and appends the first offered key, which must
 //! be an Ed25519 one, to the user's `authorized_keys` ([`authorize`]); the
@@ -89,9 +91,10 @@ pub struct Link {
 	/// When the code stops working (Unix seconds), when the link says; an
 	/// unreadable `exp` reads as absent (it only informs the phone).
 	pub expires:     Option<i64>,
-	/// Where else the host is reached: its address and service port on each
-	/// private network it is on, best first (the first in `addr`, the rest
-	/// in [`ALT`]).
+	/// Where else the host is reached: either its address and service port on
+	/// each private network it is on, best first ([`network_addrs`]), or
+	/// explicit addresses given with `--addr`, kept in the order given (the
+	/// first in `addr`, the rest in [`ALT`]).
 	pub addrs:       Vec<SocketAddr>,
 }
 
@@ -687,35 +690,17 @@ pub fn restart_replaced_service() {
 }
 
 /// A fresh offer in `dir`, minted at `now` (Unix seconds), and the link
-/// that carries it: the code "Connect from mobile" and `tern remote pair`
-/// show. Blocks.
+/// that carries it. Blocks.
+///
+/// The link advertises `addrs` as direct addresses in order (for example
+/// [`network_addrs`] or explicit `--addr` values), keeping relay fallback
+/// via the host's endpoint id unchanged.
 ///
 /// # Errors
 /// The host key or the offers file cannot be read or written, or this
 /// user has no name; for people.
 #[cfg(desktop)]
-pub fn code(dir: &Path, now: i64) -> Result<(Link, Offer), String> {
-	code_with_addrs(dir, now, None)
-}
-
-/// Like [`code`], replacing automatic private-network discovery
-/// ([`network_addrs`]) with `addrs` when `Some` (in order, at most
-/// [`MAX_ADDRS`] valid `IP:PORT` addresses; relay fallback via the host's
-/// endpoint id stays unchanged). Blocks.
-///
-/// # Errors
-/// Invalid or too many explicit addresses, the host key or offers file
-/// cannot be read or written, or this user has no name; for people.
-#[cfg(desktop)]
-pub fn code_with_addrs(
-	dir: &Path,
-	now: i64,
-	addrs: Option<Vec<SocketAddr>>,
-) -> Result<(Link, Offer), String> {
-	let addrs = match addrs {
-		Some(explicit) => validate_addrs(explicit)?,
-		None => network_addrs(),
-	};
+pub fn code(dir: &Path, now: i64, addrs: Vec<SocketAddr>) -> Result<(Link, Offer), String> {
 	let (id, fingerprint) = host_key(dir).map_err(|e| {
 		stencil_i18n::tr!("files_carly.pair_sheet.the_host_key_e", e = stencil_i18n::Arg::display(&e))
 	})?;
@@ -755,47 +740,27 @@ struct Args {
 }
 
 /// Parses one explicit `--addr` value: must be a dialable `IP:PORT`
-/// (`192.0.2.10:8376` or `[2001:db8::10]:8376`, with a non-zero port and a
-/// specified IP).
+/// (`192.0.2.10:8376` or `[2001:db8::10]:8376`, with a non-zero port, a
+/// specified canonical IP, and no IPv6 scope id).
 #[cfg(desktop)]
 fn parse_addr(raw: &str) -> Result<SocketAddr, String> {
 	let bad = || stencil_i18n::tr!("daemon.remote_pair.bad_addr", addr = format!("{raw:?}"));
 	let addr: SocketAddr = raw.parse().map_err(|_| bad())?;
+	if matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0) {
+		return Err(bad());
+	}
+	let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
 	if addr.port() == 0 || addr.ip().is_unspecified() {
 		return Err(bad());
 	}
 	Ok(addr)
 }
 
-/// Validates and deduplicates explicit addresses in order, enforcing
-/// [`MAX_ADDRS`] against the supplied count.
-#[cfg(desktop)]
-fn validate_addrs(explicit: Vec<SocketAddr>) -> Result<Vec<SocketAddr>, String> {
-	if explicit.len() > MAX_ADDRS {
-		return Err(stencil_i18n::tr!(
-			"daemon.remote_pair.too_many_addrs",
-			max = stencil_i18n::Arg::display(&MAX_ADDRS),
-		));
-	}
-	let mut out = Vec::with_capacity(explicit.len());
-	for addr in explicit {
-		if addr.port() == 0 || addr.ip().is_unspecified() {
-			return Err(stencil_i18n::tr!(
-				"daemon.remote_pair.bad_addr",
-				addr = format!("{:?}", addr.to_string()),
-			));
-		}
-		if !out.contains(&addr) {
-			out.push(addr);
-		}
-	}
-	Ok(out)
-}
-
 /// Parses `tern remote pair [--addr IP:PORT]...`.
 #[cfg(desktop)]
 fn parse(args: &[String]) -> Result<Args, String> {
-	let mut raw_addrs = Vec::new();
+	let mut count = 0usize;
+	let mut addrs = Vec::new();
 	let mut it = args.iter();
 	while let Some(arg) = it.next() {
 		let value = if arg == "--addr" {
@@ -814,18 +779,21 @@ fn parse(args: &[String]) -> Result<Args, String> {
 			));
 		};
 		let addr = parse_addr(value)?;
-		if raw_addrs.len() >= MAX_ADDRS {
+		count += 1;
+		if count > MAX_ADDRS {
 			return Err(stencil_i18n::tr!(
 				"daemon.remote_pair.too_many_addrs",
 				max = stencil_i18n::Arg::display(&MAX_ADDRS),
 			));
 		}
-		raw_addrs.push(addr);
+		if !addrs.contains(&addr) {
+			addrs.push(addr);
+		}
 	}
-	if raw_addrs.is_empty() {
+	if addrs.is_empty() {
 		return Ok(Args { addrs: None });
 	}
-	Ok(Args { addrs: Some(validate_addrs(raw_addrs)?) })
+	Ok(Args { addrs: Some(addrs) })
 }
 
 /// `tern remote pair [--addr IP:PORT]...`: "Connect from mobile" for a
@@ -871,7 +839,8 @@ pub(super) fn main(args: &[String]) -> std::process::ExitCode {
 		);
 		return ExitCode::FAILURE;
 	};
-	let (link, _) = match code_with_addrs(&dir, jiff::Timestamp::now().as_second(), args.addrs) {
+	let addrs = args.addrs.unwrap_or_else(network_addrs);
+	let (link, _) = match code(&dir, jiff::Timestamp::now().as_second(), addrs) {
 		Ok(code) => code,
 		Err(why) => {
 			errln!("{why}");
@@ -1164,11 +1133,12 @@ mod tests {
 			Ok(Args { addrs: Some(vec![a1, a2, a3, a4]) })
 		);
 
-		// Duplicate addresses within the limit are deduplicated in order.
+		// Duplicate addresses (including IPv4-mapped IPv6 equivalents) are
+		// canonicalized and deduplicated in order.
 		assert_eq!(
 			parse(&argv(&[
 				"--addr",
-				"192.0.2.10:8376",
+				"[::ffff:192.0.2.10]:8376",
 				"--addr",
 				"[2001:db8::10]:8376",
 				"--addr",
@@ -1209,8 +1179,9 @@ mod tests {
 			.is_err()
 		);
 
-		// Reject bare IPs, hostnames, port 0, unspecified IPs, missing values,
-		// and unknown flags or positional arguments.
+		// Reject bare IPs, hostnames, port 0, unspecified IPs (including
+		// IPv4-mapped), scoped IPv6 addresses, missing values, and unknown
+		// flags or positional arguments.
 		for bad in [
 			&["--addr"][..],
 			&["--addr="][..],
@@ -1223,6 +1194,8 @@ mod tests {
 			&["--addr", "[2001:db8::10]:0"][..],
 			&["--addr", "0.0.0.0:8376"][..],
 			&["--addr", "[::]:8376"][..],
+			&["--addr", "[::ffff:0.0.0.0]:8376"][..],
+			&["--addr", "[fe80::1%3]:8376"][..],
 			&["--addr", "192.0.2.10:70000"][..],
 			&["--bogus"][..],
 			&["192.0.2.10:8376"][..],
@@ -1233,7 +1206,7 @@ mod tests {
 
 	#[cfg(desktop)]
 	#[test]
-	fn code_with_addrs_replaces_discovery_keeps_relay_and_encodes_qr() {
+	fn code_uses_supplied_addrs_in_order_keeps_relay_and_encodes_qr() {
 		let dir = tempfile::tempdir().expect("tmp");
 		let explicit: Vec<SocketAddr> = vec![
 			"[2001:db8::10]:9443".parse().unwrap(),
@@ -1241,8 +1214,7 @@ mod tests {
 			"[2001:0db8:85a3::8a2e:0370:7334]:8376".parse().unwrap(),
 			"[fd00::42]:65535".parse().unwrap(),
 		];
-		let (link, offer) =
-			code_with_addrs(dir.path(), 1_800_000_000, Some(explicit.clone())).expect("code");
+		let (link, offer) = code(dir.path(), 1_800_000_000, explicit.clone()).expect("code");
 		assert_eq!(link.addrs, explicit);
 		assert!(pending(dir.path(), &offer.id, 1_800_000_000));
 
@@ -1256,16 +1228,8 @@ mod tests {
 		qrcodegen::QrCode::encode_text(&url, qrcodegen::QrCodeEcc::Medium)
 			.expect("four IPv6/IPv4 addresses fit in a Medium QR code");
 
-		// Invalid explicit addresses fail before minting an offer.
-		let clean = tempfile::tempdir().expect("tmp");
-		let too_many: Vec<SocketAddr> = (1..=5)
-			.map(|i| SocketAddr::from(([192, 0, 2, i], 8376)))
-			.collect();
-		assert!(code_with_addrs(clean.path(), 1_800_000_000, Some(too_many)).is_err());
-		assert!(!clean.path().join(OFFERS).exists(), "no offer minted on invalid addrs");
-
-		// Omitting explicit addresses keeps automatic discovery unchanged.
-		let (auto, _) = code_with_addrs(dir.path(), 1_800_000_000, None).expect("auto");
+		// Passing `network_addrs()` keeps automatic discovery unchanged.
+		let (auto, _) = code(dir.path(), 1_800_000_000, network_addrs()).expect("auto");
 		assert_eq!(auto.addrs, network_addrs());
 		assert_eq!(Link::parse(&auto.to_url()), Ok(auto));
 	}
