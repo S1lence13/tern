@@ -1,4 +1,4 @@
-# The PowerShell half of the terminal's shell integration, for Windows
+﻿# The PowerShell half of the terminal's shell integration, for Windows
 # PowerShell 5.1 and PowerShell 7 (pwsh) on any system.
 #
 # The terminal starts PowerShell with `-NoExit -Command`, naming this file in
