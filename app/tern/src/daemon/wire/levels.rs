@@ -211,7 +211,11 @@ use super::*;
 /// as it closes for good, and windows hear who does
 /// ([`Request::FollowViewers`], [`Request::Viewed`], [`Reply::Viewers`],
 /// [`VIEWERS_LEVEL`]).
-/// 97: direct native local clients mark their hello (`Hello.native`) and on
+/// 97: a scrollback page names the request it answers
+/// ([`Request::HistoryPage`]'s and [`Reply::History`]'s `request`).
+/// 98: why omp gave no usage report comes typed, for the window to word
+/// ([`super::super::omp::OmpFailure`], [`OMP_FAILURE_LEVEL`]).
+/// 99: direct native local clients mark their hello (`Hello.native`) and on
 /// Linux report their allowlisted graphical-session environment for panes they
 /// start ([`Request::SessionEnv`], [`SESSION_ENV_LEVEL`]).
 ///
@@ -220,12 +224,17 @@ use super::*;
 /// each other, skipping what they do not know (the compatibility notes in
 /// `proto/daemon.proto`), and a window compares the daemon's to tell the
 /// user it is behind.
-pub const VERSION: u32 = 97;
+pub const VERSION: u32 = 99;
 
 /// The first level whose daemons take a local Linux client's allowlisted
 /// graphical-session environment for panes it starts
 /// ([`Request::SessionEnv`]).
-pub const SESSION_ENV_LEVEL: u32 = 97;
+pub const SESSION_ENV_LEVEL: u32 = 99;
+
+/// The first level whose windows read
+/// [`OmpFailure::Failed`](super::super::omp::OmpFailure::Failed) and
+/// [`OmpFailure::Unread`](super::super::omp::OmpFailure::Unread).
+pub const OMP_FAILURE_LEVEL: u32 = 98;
 
 /// The first level whose windows say that their user viewed them
 /// ([`Request::Viewed`]) and whose daemons tell who does

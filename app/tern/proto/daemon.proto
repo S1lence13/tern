@@ -277,8 +277,8 @@ message Request {
     bool every = 6;
     // True only for a direct native local client (a desktop window or local
     // CLI, never a browser tab through `tern web serve` or a remote host;
-    // level 97). Older web relays (`< 97`) re-encode `Hello` without this
-    // field so it reads as false on a level-97 daemon and cannot present
+    // level 99). Older web relays (`< 99`) re-encode `Hello` without this
+    // field so it reads as false on a level-99 daemon and cannot present
     // native provenance for `SessionEnv` or pane env reuse.
     bool native = 7;
   }
@@ -354,7 +354,7 @@ message Request {
   // for good ends nothing.
   message Viewed {}
   // Allowlisted graphical-session variables of a local Linux client (level
-  // 97): applied only to panes started or restarted for that local client
+  // 99): applied only to panes started or restarted for that local client
   // when the daemon predates the compositor. Ignored for remote clients and
   // browser tabs, and never merged into the daemon's own environment.
   message SessionEnv {
@@ -598,6 +598,9 @@ message Request {
     // lines below `before` since (a resize rewrapped them, output folded),
     // it answers with a fresh `Snapshot` and `Synced` instead of a page.
     uint64 generation = 4;
+    // Names this request in the page answering it, never 0 (level 97; 0
+    // from older windows).
+    uint64 request = 5;
   }
   // The panes this window shows now, the focused one first (level 42): the
   // network service sends their streams ahead of the others, and the daemon
@@ -1145,7 +1148,7 @@ message Request {
     // Level 96.
     FollowViewers follow_viewers = 94;
     Viewed viewed = 95;
-    // Level 97.
+    // Level 99.
     SessionEnv session_env = 96;
   }
   // 71: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
@@ -1441,6 +1444,10 @@ message Reply {
     // The scrollback numbering `top` counts in, for the next
     // `Request.HistoryPage` (level 42; 0 from older daemons).
     uint64 generation = 6;
+    // The `request` of the `Request.HistoryPage` this answers (level 97; 0
+    // from older daemons and for scrollback nothing asked for). A window
+    // drops the answer to a request made before the pane's latest screen.
+    uint64 request = 7;
   }
   // Program output of a pane, raw as the program wrote it.
   message Output {
@@ -1900,7 +1907,8 @@ message Reply {
     string reply = 2;
   }
   // What omp session `id` (`Request.Omp`) reports (level 29): `reply` is
-  // `daemon::omp::OmpReply` JSON.
+  // `daemon::omp::OmpReply` JSON. The failures `Failed` and `Unread` go to
+  // windows of level 98 on; older ones get them in words, as `Exited`.
   message Omp {
     uint64 id = 1;
     string reply = 2;
