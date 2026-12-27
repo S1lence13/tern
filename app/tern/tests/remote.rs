@@ -2238,3 +2238,130 @@ fn phone_renames_connected_and_saved_hosts_sharing_an_ip_without_reconnecting() 
 fn app_row_name(app: &Tern, node: stencil_ui::NodeId) -> String {
 	app.ui.text_content(node)
 }
+
+#[test]
+fn a_plugin_updated_while_disconnected_reloads_open_and_new_blocks_after_reconnect() {
+	let (_tmp, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	let plugin = dir.join("server/plugins/hello");
+	std::fs::create_dir_all(&plugin).expect("the plugin's directory");
+	let manifest = "\
+schema = 1
+id = \"hello\"
+name = \"Hello\"
+version = \"1.0.0\"
+service = \"host.luau\"
+
+[ui.main]
+entry = \"ui.luau\"
+
+[[blocks]]
+id = \"hello\"
+title = \"Hello\"
+ui = \"main\"
+";
+	let host_script = "\
+local tern = require(\"tern\")
+tern.block.define(\"hello\", {
+	init = function(_cx) return {} end,
+	model = function(_state) return {} end,
+})
+";
+	let ui_script = |label: &str| {
+		format!(
+			"\
+return {{
+	mount = function(ui, _model)
+		ui.el(\"text\", \"\", \"p\")
+		ui.text(\"text\", \"{label}\")
+	end,
+}}
+"
+		)
+	};
+	std::fs::write(plugin.join("plugin.toml"), manifest).expect("manifest");
+	std::fs::write(plugin.join("host.luau"), host_script).expect("host entry");
+	std::fs::write(plugin.join("ui.luau"), ui_script("Hello, version 1")).expect("ui v1");
+	let (server, home) = serve_home(&dir);
+	let port = server.port;
+
+	let mut app = window(&dir);
+	let host = attach(&mut app, &dir, &server);
+	assert_ne!(host, hosts::LOCAL, "a remote window");
+
+	let open = app
+		.session
+		.new_plugin_block(host, "hello.hello", Vec::new(), None, tern::view::file::Where::Default)
+		.expect("open plugin block");
+	let mounts = |app: &Tern| -> Vec<String> {
+		app.ui
+			.query_all(".plugin-mount[data-plugin='hello']")
+			.expect("selector")
+			.into_iter()
+			.map(|node| app.ui.text_content(node))
+			.collect()
+	};
+	view_until(&mut app, "initial plugin block shows version 1", |app| {
+		let texts = mounts(app);
+		(app.session.plugin_ui(open).is_some()
+			&& texts.len() == 1
+			&& texts[0].contains("Hello, version 1"))
+		.then_some(())
+	});
+
+	// Stop the remote server (keeping its session daemon alive) so the client
+	// disconnects, then update the plugin and reload it on the host daemon
+	// while the client is offline.
+	let killed = Command::new("kill")
+		.args(["-TERM", &server.child.id().to_string()])
+		.status()
+		.expect("kill");
+	assert!(killed.success());
+	drop(server);
+	view_until(&mut app, "client enters reconnecting", |app| {
+		matches!(app.session.host(host)?.link.state, hosts::HostState::Reconnecting { .. })
+			.then_some(())
+	});
+
+	std::fs::write(plugin.join("ui.luau"), ui_script("Hello, version 2")).expect("ui v2");
+	let reload = Command::new(checkout::tern())
+		.args(["plugin", "reload"])
+		.env("TERN_CONFIG_DIR", dir.join("server"))
+		.env("TERN_DAEMON_SOCKET", dir.join(DAEMON_SOCKET))
+		.env("HOME", &home)
+		.output()
+		.expect("tern plugin reload");
+	assert!(
+		reload.status.success(),
+		"plugin reload failed: {}",
+		String::from_utf8_lossy(&reload.stderr)
+	);
+
+	// Bring the remote server back on the same port and verify the open block
+	// refreshes to version 2 instead of going blank, and a newly opened block
+	// renders version 2 too.
+	let _server = serve_env(&dir, port, &["--relay", "none"], &[(
+		"HOME",
+		home.to_str().expect("a UTF-8 path"),
+	)]);
+	view_until(&mut app, "open plugin block updates to version 2 after reconnect", |app| {
+		let texts = mounts(app);
+		(app.session.plugin_ui(open).is_some()
+			&& texts.len() == 1
+			&& texts[0].contains("Hello, version 2"))
+		.then_some(())
+	});
+
+	let second = app
+		.session
+		.new_plugin_block(host, "hello.hello", Vec::new(), None, tern::view::file::Where::Default)
+		.expect("second plugin block");
+	view_until(&mut app, "new plugin block shows version 2 after reconnect", |app| {
+		let texts = mounts(app);
+		(app.session.plugin_ui(second).is_some()
+			&& texts.len() == 2
+			&& texts.iter().all(|text| text.contains("Hello, version 2")))
+		.then_some(())
+	});
+}

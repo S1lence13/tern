@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+#### Plugins & SDK
+
+- Remote plugin blocks could stay blank after reconnecting when the plugin was updated while disconnected
+
 ## 1.0.5
 
 ### Changed

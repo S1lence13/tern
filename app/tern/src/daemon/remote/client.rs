@@ -1906,10 +1906,7 @@ impl Link {
 						return None;
 					}
 					let state = shared.upgrade()?;
-					// None kept is told too: the window's next edit goes over
-					// none, not over a revision this daemon no longer has.
-					let layout = welcome.layout.unwrap_or_else(|| String::from("{}"));
-					state.push(Update::Layout { json: layout, revision: 0 });
+					apply_reconnect_welcome(&state, welcome);
 					if state.focused() {
 						state.claim_sizes();
 					}
@@ -2810,6 +2807,22 @@ async fn welcome(session: &mut Session, shared: &Weak<Shared>) -> Result<Welcome
 	}
 }
 
+/// Delivers the layout and plugin catalog carried by a reconnect's [`Welcome`]
+/// before live updates from the new connection arrive.
+fn apply_reconnect_welcome(state: &Shared, welcome: Welcome) {
+	// None kept is told too: the window's next edit goes over none, not over a
+	// revision this daemon no longer has.
+	let layout = welcome.layout.unwrap_or_else(|| String::from("{}"));
+	state.push(Update::Layout { json: layout, revision: 0 });
+	// A plugin reload, install or removal while disconnected arrives in the
+	// welcome rather than as a live reload broadcast; None clears plugins when
+	// the host no longer serves them.
+	let catalog = welcome
+		.plugins
+		.unwrap_or_else(|| tern_plugins::catalog::Catalog::default().to_json());
+	state.push(Update::Plugins { catalog, plugin: String::new() });
+}
+
 #[cfg(all(test, hosts))]
 mod tests {
 	use std::path::Path;
@@ -3316,5 +3329,54 @@ mod tests {
 		link_a.refresh_remembered(&mut dialer_a);
 		assert_eq!(dialer_a.lanes.len(), 2);
 		assert_eq!(dialer_a.lanes[0].remembered, Some((id, new_addr)));
+	}
+
+	#[test]
+	fn reconnect_welcome_pushes_updated_and_empty_plugin_catalogs() {
+		let (tx, _rx) = mpsc::unbounded_channel();
+		let rtt = Arc::new(AtomicU64::new(0));
+		let (retry, _) = mpsc::unbounded_channel();
+		let shared = Arc::new(Shared::new(Remote {
+			tx,
+			queued: Arc::new(BoundedQueue::new(SEND_BUDGET)),
+			rtt,
+			retry,
+			tunnels: Arc::default(),
+		}));
+		let client = Client::from_shared(Arc::clone(&shared));
+		let catalog = tern_plugins::catalog::Catalog {
+			plugins: vec![tern_plugins::catalog::Entry {
+				id: String::from("hello"),
+				status: tern_plugins::catalog::Status::Ready,
+				..Default::default()
+			}],
+			..Default::default()
+		}
+		.to_json();
+		let welcome = |plugins| Welcome {
+			ids: 1,
+			layout: Some(String::from("{\"spaces\":[]}")),
+			identity: crate::daemon::identity::Identity::local(),
+			conn: 2,
+			build: None,
+			version: wire::VERSION,
+			plugins,
+			window: None,
+		};
+
+		apply_reconnect_welcome(&shared, welcome(Some(catalog.clone())));
+		assert_eq!(client.updates(), vec![
+			Update::Layout { json: String::from("{\"spaces\":[]}"), revision: 0 },
+			Update::Plugins { catalog, plugin: String::new() },
+		]);
+
+		apply_reconnect_welcome(&shared, welcome(None));
+		assert_eq!(client.updates(), vec![
+			Update::Layout { json: String::from("{\"spaces\":[]}"), revision: 0 },
+			Update::Plugins {
+				catalog: tern_plugins::catalog::Catalog::default().to_json(),
+				plugin:  String::new(),
+			},
+		]);
 	}
 }
