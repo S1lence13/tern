@@ -276,6 +276,63 @@ _ksi_lens_on() {
 	[[ " ${TERN_LENSES_OFF-} " != *[[:space:]]"$1"[[:space:]]* ]]
 }
 
+# Splits command line `$1` into shell words in `w`, stripping quotes and
+# backslash escapes so quoted subcommands match what the shell runs.
+_ksi_split_words() {
+	w=()
+	if [[ $1 != *[\'\"\\]* ]]; then
+		IFS=$' \t' builtin read -ra w <<< "$1"
+		return 0
+	fi
+	builtin local s="$1" i=0 n=${#1} c q= word= has=0 next
+	while (( i < n )); do
+		c=${s:i:1}
+		if [[ -n $q ]]; then
+			if [[ $c == "$q" ]]; then
+				q=
+			elif [[ $q == '"' && $c == '\' ]] && (( i + 1 < n )); then
+				next=${s:i+1:1}
+				case $next in
+					'"'|'\'|'$'|'`') word+=$next; (( i += 1 )) ;;
+					*) word+=$c ;;
+				esac
+			else
+				word+=$c
+			fi
+		else
+			case $c in
+				' '|$'\t')
+					if (( has )); then
+						w+=("$word")
+						word=
+						has=0
+					fi
+					;;
+				"'"|'"')
+					q=$c
+					has=1
+					;;
+				'\')
+					has=1
+					if (( i + 1 < n )); then
+						(( i += 1 ))
+						word+=${s:i:1}
+					fi
+					;;
+				*)
+					word+=$c
+					has=1
+					;;
+			esac
+		fi
+		(( i += 1 ))
+	done
+	if (( has )); then
+		w+=("$word")
+	fi
+	return 0
+}
+
 # With `TERN_LENSES=1`, the variables that keep command line `$1` from paging
 # or redrawing its progress, as name/value pairs in `_ksi_reply`, so Tern can
 # show its output natively. Lines with pipes, lists or redirections get none,
@@ -284,20 +341,24 @@ _ksi_hints() {
 	_ksi_reply=()
 	[[ ${TERN_LENSES-} == 1 && $1 != *[\|\;\&\<\>]* ]] || return 0
 	builtin local -a w
-	builtin read -ra w <<< "$1"
+	if [[ -n ${_ksi_git_line-} ]]; then
+		IFS=$' \t' builtin read -ra w <<< "$1"
+	else
+		_ksi_split_words "$1"
+	fi
 	while (( ${#w[@]} )); do
 		case ${w[0]} in
 			sudo|env|time|command|nice|nohup)
 				w=("${w[@]:1}")
-				while [[ ${w[0]-} == -* ]]; do w=("${w[@]:1}"); done
+				while (( ${#w[@]} )) && [[ ${w[0]} == -* ]]; do w=("${w[@]:1}"); done
 				;;
 			[[:alpha:]_]*=*) w=("${w[@]:1}") ;;
 			*) break ;;
 		esac
 	done
-	builtin local prog=${w[0]-}
+	builtin local prog="${w[0]-}"
 	prog=${prog##*/}
-	w=("${w[@]:1}")
+	if (( ${#w[@]} )); then w=("${w[@]:1}"); fi
 	builtin local lens=
 	case $prog in
 		git)
@@ -305,10 +366,10 @@ _ksi_hints() {
 				_ksi_git_viewed "${w[@]}" && _ksi_reply=(GIT_PAGER cat)
 				return 0
 			fi
-			while [[ ${w[0]-} == -* ]]; do
+			while (( ${#w[@]} )) && [[ ${w[0]} == -* ]]; do
 				# `git -p log` asks for the pager: leave it be.
 				[[ ${w[0]} == -p || ${w[0]} == --paginate ]] && return 0
-				[[ ${w[0]} == -[Cc] ]] && w=("${w[@]:1}")
+				[[ ${w[0]} == -[Cc] ]] && (( ${#w[@]} > 1 )) && w=("${w[@]:1}")
 				w=("${w[@]:1}")
 			done
 			case ${w[0]-} in
@@ -345,6 +406,7 @@ _ksi_hints() {
 		gh)
 			builtin local group= action=
 			while (( ${#w[@]} )) && [[ ${w[0]} == -* ]]; do
+				[[ ${w[0]} == -- ]] && { w=("${w[@]:1}"); break; }
 				case ${w[0]} in
 					-R|--repo|--hostname) (( ${#w[@]} > 1 )) && w=("${w[@]:1}") ;;
 				esac
@@ -354,20 +416,19 @@ _ksi_hints() {
 				group=${w[0]}
 				w=("${w[@]:1}")
 				while (( ${#w[@]} )) && [[ ${w[0]} == -* ]]; do
+					[[ ${w[0]} == -- ]] && { w=("${w[@]:1}"); break; }
 					case ${w[0]} in
 						-R|--repo|--hostname) (( ${#w[@]} > 1 )) && w=("${w[@]:1}") ;;
 					esac
 					w=("${w[@]:1}")
 				done
-				(( ${#w[@]} )) && action=${w[0]}
+				if (( ${#w[@]} )); then action=${w[0]}; fi
 			fi
 			case $group:$action in
 				pr:list|issue:list|run:list|repo:list|release:list) lens=gh.list ;;
 				pr:checks|run:view|pr:view|issue:view) lens=gh.view ;;
 			esac
-			if [[ -n $lens ]]; then
-				if _ksi_lens_on "$lens"; then _ksi_reply=(GH_PAGER cat); fi
-			elif _ksi_lens_on gh.list || _ksi_lens_on gh.view; then
+			if [[ -n $lens ]] && _ksi_lens_on "$lens"; then
 				_ksi_reply=(GH_PAGER cat)
 			fi
 			;;

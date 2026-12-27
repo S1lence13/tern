@@ -256,8 +256,14 @@ function global:__ksi_hint([string] $line) {
 			if ($idx -ge $tokens.Count) { return }
 			$verb = ([string]$tokens[$idx]).ToLowerInvariant()
 			$idx++
+			$lens = switch ($verb) {
+				{ $_ -in @('diff', 'log', 'show', 'branch', 'tag', 'stash', 'reflog', 'blame', 'shortlog') } { "git.$verb" }
+				'grep' { 'search.grep' }
+				{ $_ -in @('ls-files', 'ls-tree') } { 'git.files' }
+				default { '' }
+			}
+			if (-not $lens -or ($lens -cin $off)) { return }
 			if ($verb -eq 'diff') {
-				if ('git.diff' -in $off) { return }
 				$noExt = $false
 				for ($j = $idx; $j -lt $tokens.Count; $j++) {
 					if ([string]$tokens[$j] -ceq '--no-ext-diff') { $noExt = $true; break }
@@ -270,18 +276,8 @@ function global:__ksi_hint([string] $line) {
 					$global:LASTEXITCODE = $savedCode
 					if ($external.Trim()) { return }
 				}
-				__ksi_set_hint 'GIT_PAGER' 'cat'
-			} else {
-				$lens = switch ($verb) {
-					{ $_ -in @('log', 'show', 'branch', 'tag', 'stash', 'reflog', 'blame', 'shortlog') } { "git.$verb" }
-					'grep' { 'search.grep' }
-					{ $_ -in @('ls-files', 'ls-tree') } { 'git.files' }
-					default { '' }
-				}
-				if ($lens -and ($lens -notin $off)) {
-					__ksi_set_hint 'GIT_PAGER' 'cat'
-				}
 			}
+			__ksi_set_hint 'GIT_PAGER' 'cat'
 		}
 		'jj' {
 			$jjValued = @('-R', '--repository', '--at-op', '--at-operation', '--config', '--config-file', '--color')
@@ -298,7 +294,7 @@ function global:__ksi_hint([string] $line) {
 				{ $_ -in @('log', 'diff') } { "jj.$verb" }
 				default { '' }
 			}
-			if ($lens -and ($lens -notin $off) -and ($isUnix -or (Get-Command cat -CommandType Application -ErrorAction Ignore))) {
+			if ($lens -and ($lens -cnotin $off) -and ($isUnix -or (Get-Command cat -CommandType Application -ErrorAction Ignore))) {
 				__ksi_set_hint 'JJ_PAGER' 'cat'
 			}
 		}
@@ -306,6 +302,7 @@ function global:__ksi_hint([string] $line) {
 			$ghValued = @('-R', '--repo', '--hostname')
 			while ($idx -lt $tokens.Count -and ([string]$tokens[$idx]).StartsWith('-')) {
 				$opt = [string]$tokens[$idx]
+				if ($opt -ceq '--') { $idx++; break }
 				if ($opt -cin $ghValued) { $idx++ }
 				$idx++
 			}
@@ -316,6 +313,7 @@ function global:__ksi_hint([string] $line) {
 				$idx++
 				while ($idx -lt $tokens.Count -and ([string]$tokens[$idx]).StartsWith('-')) {
 					$opt = [string]$tokens[$idx]
+					if ($opt -ceq '--') { $idx++; break }
 					if ($opt -cin $ghValued) { $idx++ }
 					$idx++
 				}
@@ -328,25 +326,24 @@ function global:__ksi_hint([string] $line) {
 				{ $_ -in @('pr:checks', 'run:view', 'pr:view', 'issue:view') } { 'gh.view' }
 				default { '' }
 			}
-			$on = if ($lens) { $lens -notin $off } else { ('gh.list' -notin $off) -or ('gh.view' -notin $off) }
-			if ($on -and ($isUnix -or (Get-Command cat -CommandType Application -ErrorAction Ignore))) {
+			if ($lens -and ($lens -cnotin $off) -and ($isUnix -or (Get-Command cat -CommandType Application -ErrorAction Ignore))) {
 				__ksi_set_hint 'GH_PAGER' 'cat'
 			}
 		}
-		'bat' { if ('view.file' -notin $off) { __ksi_set_hint 'BAT_PAGING' 'never' } }
+		'bat' { if ('view.file' -cnotin $off) { __ksi_set_hint 'BAT_PAGING' 'never' } }
 		'docker' {
 			$first = if ($idx -lt $tokens.Count) { ([string]$tokens[$idx]).ToLowerInvariant() } else { '' }
 			$second = if ($idx + 1 -lt $tokens.Count) { ([string]$tokens[$idx + 1]).ToLowerInvariant() } else { '' }
-			if (('docker.build' -notin $off) -and ($first -eq 'build' -or (($first -in @('compose', 'buildx')) -and $second -eq 'build'))) {
+			if (('docker.build' -cnotin $off) -and ($first -eq 'build' -or (($first -in @('compose', 'buildx')) -and $second -eq 'build'))) {
 				__ksi_set_hint 'BUILDKIT_PROGRESS' 'plain'
 			}
 		}
-		'man' { if ($isUnix -and ('docs.man' -notin $off)) { __ksi_set_hint 'MANPAGER' 'cat' } }
-		'systemctl' { if ($isUnix -and ('docs.systemd' -notin $off)) { __ksi_set_hint 'SYSTEMD_PAGER' 'cat' } }
-		'journalctl' { if ($isUnix -and ('docs.systemd' -notin $off)) { __ksi_set_hint 'SYSTEMD_PAGER' 'cat' } }
-		'aws' { if ($isUnix -and ('cloud.json' -notin $off)) { __ksi_set_hint 'AWS_PAGER' '' } }
-		'psql' { if ($isUnix -and ('view.sql' -notin $off)) { __ksi_set_hint 'PSQL_PAGER' 'cat' } }
-		'ls' { if ($isUnix -and ('files.ls' -notin $off)) { __ksi_set_hint 'CLICOLOR' '1' } }
+		'man' { if ($isUnix -and ('docs.man' -cnotin $off)) { __ksi_set_hint 'MANPAGER' 'cat' } }
+		'systemctl' { if ($isUnix -and ('docs.systemd' -cnotin $off)) { __ksi_set_hint 'SYSTEMD_PAGER' 'cat' } }
+		'journalctl' { if ($isUnix -and ('docs.systemd' -cnotin $off)) { __ksi_set_hint 'SYSTEMD_PAGER' 'cat' } }
+		'aws' { if ($isUnix -and ('cloud.json' -cnotin $off)) { __ksi_set_hint 'AWS_PAGER' '' } }
+		'psql' { if ($isUnix -and ('view.sql' -cnotin $off)) { __ksi_set_hint 'PSQL_PAGER' 'cat' } }
+		'ls' { if ($isUnix -and ('files.ls' -cnotin $off)) { __ksi_set_hint 'CLICOLOR' '1' } }
 	}
 }
 

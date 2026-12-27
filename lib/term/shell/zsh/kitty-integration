@@ -204,6 +204,9 @@ _ksi_hints() {
 	[[ ${TERN_LENSES-} == 1 && $1 != *[\|\;\&\<\>]* ]] || return 0
 	'builtin' 'local' -a w
 	w=(${(z)1})
+	if [[ -z ${_ksi_git_line-} ]] && (( $#w )); then
+		w=("${(@Q)w}")
+	fi
 	while (( $#w )) && [[ $w[1] == [[:alpha:]_][[:alnum:]_]#=* ||
 		$w[1] == (sudo|env|time|command|nice|nohup) ]]; do
 		if [[ $w[1] == (sudo|env|time|command|nice|nohup) ]]; then
@@ -261,6 +264,7 @@ _ksi_hints() {
 		gh)
 			'builtin' 'local' group= action=
 			while (( $#w )) && [[ $w[1] == -* ]]; do
+				[[ $w[1] == -- ]] && { shift w; break; }
 				[[ $w[1] == (-R|--repo|--hostname) ]] && (( $#w > 1 )) && shift w
 				shift w
 			done
@@ -268,18 +272,17 @@ _ksi_hints() {
 				group=$w[1]
 				shift w
 				while (( $#w )) && [[ $w[1] == -* ]]; do
+					[[ $w[1] == -- ]] && { shift w; break; }
 					[[ $w[1] == (-R|--repo|--hostname) ]] && (( $#w > 1 )) && shift w
 					shift w
 				done
-				(( $#w )) && action=$w[1]
+				if (( $#w )); then action=$w[1]; fi
 			fi
 			case $group:$action in
 				pr:list|issue:list|run:list|repo:list|release:list) lens=gh.list ;;
 				pr:checks|run:view|pr:view|issue:view) lens=gh.view ;;
 			esac
-			if [[ -n $lens ]]; then
-				if _ksi_lens_on "$lens"; then reply=(GH_PAGER cat); fi
-			elif _ksi_lens_on gh.list || _ksi_lens_on gh.view; then
+			if [[ -n $lens ]] && _ksi_lens_on "$lens"; then
 				reply=(GH_PAGER cat)
 			fi
 			;;

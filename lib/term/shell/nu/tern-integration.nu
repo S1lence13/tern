@@ -249,8 +249,46 @@ do --env {
 		if ($env.TERN_LENSES? | default "") != "1" or ($line =~ '[|;&<>]') {
 			return []
 		}
-		let off = ($env.TERN_LENSES_OFF? | default "" | str replace -a "\t" " " | split row " " | where $it != "")
-		mut w = ($line | split row " " | where $it != "")
+		let off = ($env.TERN_LENSES_OFF? | default "" | str replace -ar '\s+' " " | split row " " | where $it != "")
+		mut w = if not ($line =~ r#'['"]'#) {
+			$line | str replace -ar '\s+' " " | split row " " | where $it != ""
+		} else {
+			mut words = []
+			mut cur = ""
+			mut has = false
+			mut q = ""
+			mut esc = false
+			for ch in ($line | split chars) {
+				if $esc {
+					$cur = $cur + $ch
+					$has = true
+					$esc = false
+				} else if $q != "" {
+					if $ch == $q {
+						$q = ""
+					} else if $q == "\"" and $ch == "\\" {
+						$esc = true
+					} else {
+						$cur = $cur + $ch
+					}
+				} else if $ch == " " or $ch == "\t" {
+					if $has {
+						$words = ($words | append $cur)
+						$cur = ""
+						$has = false
+					}
+				} else if $ch == "\"" or $ch == "'" {
+					$q = $ch
+					$has = true
+				} else {
+					$cur = $cur + $ch
+					$has = true
+				}
+			}
+			if $esc { $cur = $cur + "\\" }
+			if $has { $words = ($words | append $cur) }
+			$words
+		}
 		let wrappers = [sudo env time command nice nohup]
 		while ($w | is-not-empty) and (($w.0 in $wrappers) or ($w.0 =~ '^[A-Za-z_][A-Za-z0-9_]*=')) {
 			let first = $w.0
@@ -326,12 +364,20 @@ do --env {
 			"gh" => {
 				let valued = [-R --repo --hostname]
 				while ($w | is-not-empty) and ($w.0 starts-with "-") {
+					if $w.0 == "--" {
+						$w = ($w | skip 1)
+						break
+					}
 					if ($w.0 in $valued) { $w = ($w | skip 1) }
 					$w = ($w | skip 1)
 				}
 				let group = ($w | get 0? | default "")
 				$w = ($w | skip 1)
 				while ($w | is-not-empty) and ($w.0 starts-with "-") {
+					if $w.0 == "--" {
+						$w = ($w | skip 1)
+						break
+					}
 					if ($w.0 in $valued) { $w = ($w | skip 1) }
 					$w = ($w | skip 1)
 				}
@@ -341,19 +387,14 @@ do --env {
 					"pr:checks" | "run:view" | "pr:view" | "issue:view" => "gh.view"
 					_ => ""
 				}
-				let on = if ($lens | is-not-empty) {
-					$lens not-in $off
-				} else {
-					("gh.list" not-in $off) or ("gh.view" not-in $off)
-				}
-				if $on { [{name: GH_PAGER, value: cat}] } else { [] }
+				if ($lens | is-not-empty) and ($lens not-in $off) { [{name: GH_PAGER, value: cat}] } else { [] }
 			}
-			"man" => if "docs.man" not-in $off { [{name: MANPAGER, value: cat}] } else { [] }
-			"systemctl" | "journalctl" => if "docs.systemd" not-in $off { [{name: SYSTEMD_PAGER, value: cat}] } else { [] }
-			"aws" => if "cloud.json" not-in $off { [{name: AWS_PAGER, value: ""}] } else { [] }
-			"bat" => if "view.file" not-in $off { [{name: BAT_PAGING, value: never}] } else { [] }
-			"psql" => if "view.sql" not-in $off { [{name: PSQL_PAGER, value: cat}] } else { [] }
-			"ls" => if "files.ls" not-in $off { [{name: CLICOLOR, value: "1"}] } else { [] }
+			"man" => { if "docs.man" not-in $off { [{name: MANPAGER, value: cat}] } else { [] } }
+			"systemctl" | "journalctl" => { if "docs.systemd" not-in $off { [{name: SYSTEMD_PAGER, value: cat}] } else { [] } }
+			"aws" => { if "cloud.json" not-in $off { [{name: AWS_PAGER, value: ""}] } else { [] } }
+			"bat" => { if "view.file" not-in $off { [{name: BAT_PAGING, value: never}] } else { [] } }
+			"psql" => { if "view.sql" not-in $off { [{name: PSQL_PAGER, value: cat}] } else { [] } }
+			"ls" => { if "files.ls" not-in $off { [{name: CLICOLOR, value: "1"}] } else { [] } }
 			_ => []
 		}
 	}

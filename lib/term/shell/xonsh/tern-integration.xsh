@@ -185,7 +185,10 @@ def _ksi_setup(rc_file, ctx):
 		if str(env.get("TERN_LENSES", "")) != "1" or any(c in line for c in "|;&<>"):
 			return []
 		off = set(str(env.get("TERN_LENSES_OFF", "")).split())
-		w = line.split()
+		try:
+			w = shlex.split(line)
+		except ValueError:
+			w = line.split()
 		while w and (w[0] in wrappers or assignment.match(w[0])):
 			if w.pop(0) in wrappers:
 				while w and w[0].startswith("-"):
@@ -221,16 +224,21 @@ def _ksi_setup(rc_file, ctx):
 		if prog == "gh":
 			gh_valued = ("-R", "--repo", "--hostname")
 			while w and w[0].startswith("-"):
+				if w[0] == "--":
+					w.pop(0)
+					break
 				if w.pop(0) in gh_valued and w:
 					w.pop(0)
 			group = w.pop(0) if w else ""
 			while w and w[0].startswith("-"):
+				if w[0] == "--":
+					w.pop(0)
+					break
 				if w.pop(0) in gh_valued and w:
 					w.pop(0)
 			action = w[0] if w else ""
 			lens = gh_lenses.get((group, action))
-			on = (lens not in off) if lens else ("gh.list" not in off or "gh.view" not in off)
-			return [("GH_PAGER", "cat")] if on else []
+			return [("GH_PAGER", "cat")] if lens and lens not in off else []
 		if prog == "docker":
 			building = w[:1] == ["build"] or (w[:1] in (["compose"], ["buildx"]) and w[1:2] == ["build"])
 			return [("BUILDKIT_PROGRESS", "plain")] if building and "docker.build" not in off else []

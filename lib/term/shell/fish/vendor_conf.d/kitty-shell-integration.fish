@@ -151,7 +151,19 @@ end
 function __ksi_hints --description "Pager hints for a command line"
 	test "$TERN_LENSES" = 1; or return
 	string match -qr '[|;&<>]' -- $argv[1]; and return
-	set --local w (string split --no-empty ' ' -- $argv[1])
+	set --local w
+	if string match -qr -- '[\'"\\\\\t]' $argv[1]
+		for tok in (string match -ra -- '(?:[^\s\'"\\\\]|\'[^\']*\'|"(?:\\\\.|[^"\\\\])*"|\\\\.)+' $argv[1])
+			set --local u (string unescape -- $tok 2>/dev/null)
+			if test $status -eq 0
+				set --append w $u
+			else
+				set --append w $tok
+			end
+		end
+	else
+		set w (string split --no-empty ' ' -- $argv[1])
+	end
 	while set -q w[1]
 		switch $w[1]
 			case sudo env time command nice nohup
@@ -226,6 +238,10 @@ function __ksi_hints --description "Pager hints for a command line"
 			end
 		case gh
 			while set -q w[1]; and string match -q -- '-*' $w[1]
+				if test "$w[1]" = --
+					set -e w[1]
+					break
+				end
 				contains -- $w[1] -R --repo --hostname; and set -q w[2]; and set -e w[1]
 				set -e w[1]
 			end
@@ -235,6 +251,10 @@ function __ksi_hints --description "Pager hints for a command line"
 				set group $w[1]
 				set -e w[1]
 				while set -q w[1]; and string match -q -- '-*' $w[1]
+					if test "$w[1]" = --
+						set -e w[1]
+						break
+					end
 					contains -- $w[1] -R --repo --hostname; and set -q w[2]; and set -e w[1]
 					set -e w[1]
 				end
@@ -246,9 +266,7 @@ function __ksi_hints --description "Pager hints for a command line"
 				case pr:checks run:view pr:view issue:view
 					set lens gh.view
 			end
-			if test -n "$lens"
-				__ksi_lens_on $lens; and echo GH_PAGER cat
-			else if __ksi_lens_on gh.list; or __ksi_lens_on gh.view
+			if test -n "$lens"; and __ksi_lens_on $lens
 				echo GH_PAGER cat
 			end
 		case man

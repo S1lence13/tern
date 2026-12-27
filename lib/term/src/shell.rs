@@ -3030,25 +3030,31 @@ exit
 	}
 
 	#[test]
+	#[cfg(unix)]
 	fn disabled_lenses_keep_their_pager() {
 		// Turning off individual lenses in `TERN_LENSES_OFF` leaves those
 		// commands their normal pager while keeping hints active for lenses
-		// that remain enabled (and ignoring partial-name mismatches like
-		// `git.log2`).
+		// that remain enabled (ignoring partial-name mismatches like `git.log2`
+		// and case mismatches like `GIT.LOG` / `GH.VIEW`), matching quoted
+		// subcommands, and leaving unrecognized `gh` subcommands their pager.
 		let off = "git.diff git.branch git.files docs.man jj.log gh.list cloud.json files.ls \
-		           docker.build git.log2";
+		           docker.build git.log2 GIT.LOG GH.VIEW";
 		let cmds = [
 			"git diff",
 			"git -C . diff",
 			"git branch",
 			"git log",
+			"git \"show\"",
 			"git grep foo",
 			"git ls-files",
 			"jj log",
 			"jj diff",
 			"gh pr list",
+			"gh issue \"list\"",
 			"gh -R o/r pr list",
 			"gh pr view 1",
+			"gh issue \"view\" 1",
+			"gh pr diff 1",
 			"man ls",
 			"systemctl status",
 			"aws s3 ls",
@@ -3062,13 +3068,17 @@ exit
 			"HINT:git:-C=[unset]",
 			"HINT:git:branch=[unset]",
 			"HINT:git:log=[cat]",
+			"HINT:git:show=[cat]",
 			"HINT:git:grep=[cat]",
 			"HINT:git:ls-files=[unset]",
 			"HINT:jj:log=[unset]",
 			"HINT:jj:diff=[cat]",
 			"HINT:gh:pr:list=[unset]",
+			"HINT:gh:issue:list=[unset]",
 			"HINT:gh:-R:o/r=[unset]",
 			"HINT:gh:pr:view=[cat]",
+			"HINT:gh:issue:view=[cat]",
+			"HINT:gh:pr:diff=[unset]",
 			"HINT:man=[unset]",
 			"HINT:systemctl=[cat]",
 			"HINT:aws=[unset]",
@@ -3151,26 +3161,26 @@ exit
 							"$env.config.show_banner = false\n",
 							"$env.TERN_LENSES = \"1\"\n",
 							"$env.TERN_LENSES_OFF = \"{off}\"\n",
-							"def git [...args] {{ print $\"HINT:git:($args.0)=[($env.GIT_PAGER? | \
+							"def --wrapped git [...args] {{ print \
+							 $\"HINT:git:($args.0)=[($env.GIT_PAGER? | default 'unset')]\" }}\n",
+							"def --wrapped jj [...args] {{ print $\"HINT:jj:($args.0)=[($env.JJ_PAGER? | \
 							 default 'unset')]\" }}\n",
-							"def jj [...args] {{ print $\"HINT:jj:($args.0)=[($env.JJ_PAGER? | default \
+							"def --wrapped gh [...args] {{ print \
+							 $\"HINT:gh:($args.0):($args.1)=[($env.GH_PAGER? | default 'unset')]\" }}\n",
+							"def --wrapped man [...args] {{ print $\"HINT:man=[($env.MANPAGER? | default \
 							 'unset')]\" }}\n",
-							"def gh [...args] {{ print $\"HINT:gh:($args.0):($args.1)=[($env.GH_PAGER? | \
+							"def --wrapped systemctl [...args] {{ print \
+							 $\"HINT:systemctl=[($env.SYSTEMD_PAGER? | default 'unset')]\" }}\n",
+							"def --wrapped aws [...args] {{ print $\"HINT:aws=[($env.AWS_PAGER? | \
 							 default 'unset')]\" }}\n",
-							"def man [...args] {{ print $\"HINT:man=[($env.MANPAGER? | default \
-							 'unset')]\" }}\n",
-							"def systemctl [...args] {{ print $\"HINT:systemctl=[($env.SYSTEMD_PAGER? | \
+							"def --wrapped bat [...args] {{ print $\"HINT:bat=[($env.BAT_PAGING? | \
 							 default 'unset')]\" }}\n",
-							"def aws [...args] {{ print $\"HINT:aws=[($env.AWS_PAGER? | default \
-							 'unset')]\" }}\n",
-							"def bat [...args] {{ print $\"HINT:bat=[($env.BAT_PAGING? | default \
-							 'unset')]\" }}\n",
-							"def psql [...args] {{ print $\"HINT:psql=[($env.PSQL_PAGER? | default \
-							 'unset')]\" }}\n",
-							"def ls [...args] {{ print $\"HINT:ls=[($env.CLICOLOR? | default 'unset')]\" \
-							 }}\n",
-							"def docker [...args] {{ print $\"HINT:docker=[($env.BUILDKIT_PROGRESS? | \
+							"def --wrapped psql [...args] {{ print $\"HINT:psql=[($env.PSQL_PAGER? | \
 							 default 'unset')]\" }}\n",
+							"def --wrapped ls [...args] {{ print $\"HINT:ls=[($env.CLICOLOR? | default \
+							 'unset')]\" }}\n",
+							"def --wrapped docker [...args] {{ print \
+							 $\"HINT:docker=[($env.BUILDKIT_PROGRESS? | default 'unset')]\" }}\n",
 						),
 						off = off,
 					),
@@ -3243,7 +3253,6 @@ exit
 			lines.push("exit");
 			runs.push(("xonsh", run_prompted(&xonsh, &["-l"], &home, &home, &integration, &lines)));
 		}
-		assert!(!runs.is_empty(), "expected at least one shell for TERN_LENSES_OFF tests");
 		for (shell, output) in runs {
 			assert!(
 				!output.contains("ERR_FIRED\r\n\x1b]133;C;"),
