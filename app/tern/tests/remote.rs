@@ -2312,17 +2312,18 @@ return {{
 
 	// Stop the remote server (keeping its session daemon alive) so the client
 	// disconnects, then update the plugin and reload it on the host daemon
-	// while the client is offline.
+	// while the client is offline. Wait for the client to observe the graceful
+	// shutdown before dropping `server`, since `Server::drop` sends SIGKILL.
 	let killed = Command::new("kill")
 		.args(["-TERM", &server.child.id().to_string()])
 		.status()
 		.expect("kill");
 	assert!(killed.success());
-	drop(server);
 	view_until(&mut app, "client enters reconnecting", |app| {
 		matches!(app.session.host(host)?.link.state, hosts::HostState::Reconnecting { .. })
 			.then_some(())
 	});
+	drop(server);
 
 	std::fs::write(plugin.join("ui.luau"), ui_script("Hello, version 2")).expect("ui v2");
 	let reload = Command::new(checkout::tern())

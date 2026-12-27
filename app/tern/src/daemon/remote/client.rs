@@ -3332,7 +3332,11 @@ mod tests {
 	}
 
 	#[test]
-	fn reconnect_welcome_pushes_updated_and_empty_plugin_catalogs() {
+	fn reconnect_welcome_updates_and_clears_session_plugin_catalog() {
+		use std::path::PathBuf;
+
+		use crate::session::{Session, file::Where};
+
 		let (tx, _rx) = mpsc::unbounded_channel();
 		let rtt = Arc::new(AtomicU64::new(0));
 		let (retry, _) = mpsc::unbounded_channel();
@@ -3344,39 +3348,74 @@ mod tests {
 			tunnels: Arc::default(),
 		}));
 		let client = Client::from_shared(Arc::clone(&shared));
-		let catalog = tern_plugins::catalog::Catalog {
-			plugins: vec![tern_plugins::catalog::Entry {
-				id: String::from("hello"),
-				status: tern_plugins::catalog::Status::Ready,
+		let catalog_with = |block_id: &str| {
+			tern_plugins::catalog::Catalog {
+				plugins: vec![tern_plugins::catalog::Entry {
+					id: String::from("hello"),
+					status: tern_plugins::catalog::Status::Ready,
+					host: true,
+					blocks: vec![tern_plugins::catalog::BlockType {
+						id: String::from(block_id),
+						title: String::from("Hello"),
+						palette: true,
+						..Default::default()
+					}],
+					..Default::default()
+				}],
 				..Default::default()
-			}],
-			..Default::default()
-		}
-		.to_json();
+			}
+			.to_json()
+		};
 		let welcome = |plugins| Welcome {
-			ids: 1,
-			layout: Some(String::from("{\"spaces\":[]}")),
+			ids: 1 << 20,
+			layout: None,
 			identity: crate::daemon::identity::Identity::local(),
 			conn: 2,
 			build: None,
 			version: wire::VERSION,
 			plugins,
-			window: None,
+			window: Some(String::new()),
 		};
 
-		apply_reconnect_welcome(&shared, welcome(Some(catalog.clone())));
-		assert_eq!(client.updates(), vec![
-			Update::Layout { json: String::from("{\"spaces\":[]}"), revision: 0 },
-			Update::Plugins { catalog, plugin: String::new() },
-		]);
+		let mut session =
+			Session::new(crate::settings::Settings::default(), PathBuf::from("/tmp"), true);
+		let host = session
+			.attach_client("me@box", client, welcome(Some(catalog_with("first"))))
+			.expect("attach remote host");
+		assert!(
+			session
+				.new_plugin_block(host, "hello.first", Vec::new(), None, Where::Default)
+				.is_some(),
+			"initial welcome populates the remote host catalog",
+		);
+		assert!(
+			session
+				.new_plugin_block(host, "hello.second", Vec::new(), None, Where::Default)
+				.is_none(),
+		);
+
+		apply_reconnect_welcome(&shared, welcome(Some(catalog_with("second"))));
+		session.poll();
+		assert!(
+			session
+				.new_plugin_block(host, "hello.first", Vec::new(), None, Where::Default)
+				.is_none(),
+			"replaced block type is no longer offered after reconnect",
+		);
+		assert!(
+			session
+				.new_plugin_block(host, "hello.second", Vec::new(), None, Where::Default)
+				.is_some(),
+			"updated block type is offered after reconnect",
+		);
 
 		apply_reconnect_welcome(&shared, welcome(None));
-		assert_eq!(client.updates(), vec![
-			Update::Layout { json: String::from("{\"spaces\":[]}"), revision: 0 },
-			Update::Plugins {
-				catalog: tern_plugins::catalog::Catalog::default().to_json(),
-				plugin:  String::new(),
-			},
-		]);
+		session.poll();
+		assert!(
+			session
+				.new_plugin_block(host, "hello.second", Vec::new(), None, Where::Default)
+				.is_none(),
+			"omitted reconnect catalog clears the remote host catalog",
+		);
 	}
 }
