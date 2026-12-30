@@ -174,8 +174,7 @@ pub enum Pipe {
 	/// A box shadow too sharp to blur (under a tenth of a device px of sigma),
 	/// its instance read once per vertex.
 	ShadowSharp,
-	/// An unclipped blurred outer box shadow, its instance read once per
-	/// vertex.
+	/// Outer rounded/superellipse box shadows fetched once per vertex.
 	ShadowSimple,
 	/// Layer/backdrop composite with a blend mode.
 	Comp(BlendMode),
@@ -190,6 +189,8 @@ pub enum Pipe {
 	SolidPath,
 	/// Painted retained path with only rounded clips.
 	PaintedPath,
+	/// Solid smooth path rasterized into the mono glyph atlas.
+	PathAtlas,
 	/// Normal-blend composite whose shape and clips are rounded rects (no
 	/// `ShapeSet` or retained path), reading its instance once per vertex.
 	CompPathless,
@@ -608,6 +609,9 @@ pub struct Pipelines {
 	pub(crate) base:          Raster,
 	/// [`Raster::filter`] of `base` narrowed to 1:1 backdrop extraction.
 	pub(crate) extract_1x:    gpu::Pipeline,
+	/// [`Raster::filter`] of `base` narrowed to 2:1 box-filtered backdrop
+	/// extraction.
+	pub(crate) extract_2x:    gpu::Pipeline,
 	/// Multisampled pipelines for [`Op::Pass`]es while MSAA is on.
 	msaa:                     Option<Raster>,
 	/// Pipelines drawing a window frame's root canvas straight into a
@@ -1129,7 +1133,8 @@ pub struct Renderer {
 	/// [`Self::pipelines_landed`] to report once a background shader lands.
 	#[cfg(native)]
 	pending_pipeline_epoch:   Option<u64>,
-	/// Only windows that can wake on completion defer changes to MSAA.
+	/// Only windows that can wake on completion draw without MSAA until its
+	/// pipelines are built.
 	#[cfg(native)]
 	window_msaa:              OnceLock<WindowMsaa>,
 }
@@ -1140,8 +1145,10 @@ pub struct Renderer {
 struct WindowMsaa {
 	/// Wakes this window alone: no other waits for its pipelines.
 	wake:     Arc<dyn Fn() + Send + Sync>,
-	/// Whether it drew a frame, which can stay on screen meanwhile.
+	/// Whether it drew a frame, which tells `direct`.
 	drawn:    bool,
+	/// The sample count asked for before that frame, which starts its build.
+	first:    Option<u32>,
 	/// The drawable's format if that frame drew straight into it
 	/// ([`Compose::Drawable`]).
 	direct:   Option<Format>,
@@ -1154,6 +1161,7 @@ impl std::fmt::Debug for WindowMsaa {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("WindowMsaa")
 			.field("drawn", &self.drawn)
+			.field("first", &self.first)
 			.field("direct", &self.direct)
 			.field("building", &self.building)
 			.finish_non_exhaustive()
@@ -1169,8 +1177,13 @@ impl WindowMsaa {
 	/// The pipelines for `samples` samples once they are built. One build runs
 	/// at a time, whatever the setting does meanwhile: a change waits for it,
 	/// then takes its pipelines or starts its own. Switching back and forth
-	/// queues nothing.
+	/// queues nothing. Before the window's first frame, [`Self::drew`] starts
+	/// it.
 	fn request(&mut self, gpu: &Gpu, samples: u32) -> Option<Raster> {
+		if !self.drawn {
+			self.first = Some(samples);
+			return None;
+		}
 		if let Some(rx) = &self.building {
 			match rx.try_recv() {
 				Err(flume::TryRecvError::Empty) => return None,
@@ -1186,8 +1199,9 @@ impl WindowMsaa {
 		}
 		let (tx, rx) = flume::bounded(1);
 		self.building = Some(rx);
+		let device_use = crate::DeviceUse::begin();
 		let (gpu, direct, wake) = (gpu.clone(), self.direct, Arc::clone(&self.wake));
-		stencil_thread::pool(stencil_thread::Qos::Utility).spawn(move || {
+		let build = move || {
 			// The window closed before this ran.
 			if tx.is_disconnected() || gpu.lost() {
 				return;
@@ -1208,8 +1222,23 @@ impl WindowMsaa {
 			if tx.send((direct, raster)).is_ok() {
 				wake();
 			}
+		};
+		stencil_thread::pool(stencil_thread::Qos::Utility).spawn(move || {
+			// `build` drops its device handle, maybe the last, as it returns.
+			build();
+			drop(device_use);
 		});
 		None
+	}
+
+	/// Notes a frame drawn straight into a drawable of format `direct`, or
+	/// not, and starts the build its first frame did not wait for.
+	fn drew(&mut self, gpu: &Gpu, direct: Option<Format>) {
+		self.drawn = true;
+		self.direct = direct;
+		if let Some(samples) = self.first.take() {
+			self.request(gpu, samples);
+		}
 	}
 }
 
@@ -1490,6 +1519,21 @@ impl Pipelines {
 			}
 			.desc(),
 		);
+		let extract_2x = device.pipeline(
+			&Spec {
+				label:    "stencil extract 2x",
+				layout:   &filter_layout,
+				module:   &filter_module,
+				vs:       "vs_full",
+				fs:       "fs_extract_2x",
+				format:   TARGET_FORMAT,
+				blend:    None,
+				topology: Topology::Triangles,
+				samples:  1,
+				pathless: false,
+			}
+			.desc(),
+		);
 		#[cfg_attr(not(target_os = "ios"), expect(unused_mut, reason = "iOS adds its drawables"))]
 		let mut pipes = Self {
 			main_layout,
@@ -1498,6 +1542,7 @@ impl Pipelines {
 			filter_module,
 			base,
 			extract_1x,
+			extract_2x,
 			msaa: None,
 			drawables: Vec::new(),
 			blit: HashMap::default(),
@@ -2358,6 +2403,7 @@ struct CompactRaster {
 	shape:        gpu::Pipeline,
 	path:         gpu::Pipeline,
 	painted_path: gpu::Pipeline,
+	path_atlas:   gpu::Pipeline,
 	paints:       Vec<Option<gpu::Pipeline>>,
 	composites:   [(BlendMode, gpu::Pipeline); 7],
 }
@@ -2379,8 +2425,12 @@ impl CompactRaster {
 		let mut painted_path = painted.desc();
 		painted_path.label = "stencil painted path";
 		painted_path.fragment = "fs_painted_path";
-		let [fill, shape, path, painted_path] =
-			device.pipelines([painted.desc(), shape, path, painted_path]);
+		let mut path_atlas = painted.desc();
+		path_atlas.label = "stencil path atlas";
+		path_atlas.vertex = "vs_path_atlas";
+		path_atlas.fragment = "fs_path_atlas";
+		let [fill, shape, path, painted_path, path_atlas] =
+			device.pipelines([painted.desc(), shape, path, painted_path, path_atlas]);
 		let descs = blends.map(|(mode, spec)| {
 			let mut desc = flat.desc();
 			desc.label = spec.label;
@@ -2394,7 +2444,7 @@ impl CompactRaster {
 		let mut built = device.pipelines(descs).into_iter();
 		let composites =
 			blends.map(|(mode, _)| (mode, built.next().expect("one pipeline per blend")));
-		Self { fill, shape, path, painted_path, composites, paints: Vec::new() }
+		Self { fill, shape, path, painted_path, path_atlas, composites, paints: Vec::new() }
 	}
 
 	fn composite(&self, mode: BlendMode) -> &gpu::Pipeline {
@@ -2682,7 +2732,7 @@ impl Raster {
 			samples,
 			pathless: true,
 		};
-		let text = simple("stencil text", "vs_prim", "fs_text");
+		let text = simple("stencil text", "vs_text", "fs_text");
 		// Component alpha with one source a pass (no dual-source blending):
 		// the first pass multiplies each channel of the target by one minus
 		// its coverage, the second adds the ink, so each channel blends over
@@ -2711,10 +2761,7 @@ impl Raster {
 		let image = Spec { pathless: false, ..simple("stencil image", "vs_image", "fs_image") };
 		let shadow = simple("stencil shadow", "vs_prim", "fs_shadow");
 		let shadow_sharp = simple("stencil shadow sharp", "vs_shadow_sharp", "fs_shadow_sharp");
-		let shadow_simple = Spec {
-			pathless: false,
-			..simple("stencil shadow simple", "vs_shadow_simple", "fs_shadow_simple")
-		};
+		let shadow_simple = simple("stencil shadow simple", "vs_shadow_simple", "fs_shadow_simple");
 		let filter = Spec {
 			label: "stencil filter",
 			layout: filter_layout,
@@ -2960,6 +3007,7 @@ impl Raster {
 			Pipe::ShapeFill => &self.compact.as_ref().unwrap().shape,
 			Pipe::SolidPath => &self.compact.as_ref().unwrap().path,
 			Pipe::PaintedPath => &self.compact.as_ref().unwrap().painted_path,
+			Pipe::PathAtlas => &self.compact.as_ref().unwrap().path_atlas,
 			Pipe::PaintedFill(None) => &self.compact.as_ref().unwrap().fill,
 			Pipe::PaintedFill(Some(kind)) => self.compact.as_ref().unwrap().paints[kind.slot()]
 				.as_ref()
@@ -3132,8 +3180,9 @@ fn plan_into(
 	// parallel rasterization only changes when the glyphs are drawn, not the
 	// layout they end up in.
 	let writers = fragments.prepare(shared, gpu, &mut glyphs, &schedule);
-	canvas.prepare_paths(shared, gpu, scene, scale);
 	let root_writes = canvas.prepare(shared, gpu, scene, &mut glyphs);
+	fragments.prepare_paths(shared, gpu, &schedule);
+	canvas.prepare_paths(shared, gpu, scene, scale);
 	if writers {
 		canvas.prepare_hashes(shared, scene, None);
 	}
@@ -3576,24 +3625,23 @@ impl Renderer {
 			// Drop pipelines that landed for a setting since undone, but let a
 			// build under way finish: a later change may want it.
 			#[cfg(native)]
-			if let Some(window) = self.window_msaa.get_mut()
-				&& window.landed()
-			{
-				window.building = None;
+			if let Some(window) = self.window_msaa.get_mut() {
+				window.first = None;
+				if window.landed() {
+					window.building = None;
+				}
 			}
 			return (wanted, None);
 		}
-		// OpenGL links on the thread it draws with, so its frames would wait
-		// for the new pipelines either way.
+		// Also on OpenGL, whose device links on its own thread: a frame held
+		// up there is skipped (`Surface::buffer_free`), while this thread
+		// would wait for every link.
 		#[cfg(native)]
-		if !gpu.device.info().api.is_gl()
-			&& let Some(window) = self.window_msaa.get_mut()
-			&& window.drawn
-		{
+		if let Some(window) = self.window_msaa.get_mut() {
 			let raster = window.request(gpu, wanted);
 			return (if raster.is_some() { wanted } else { current }, raster);
 		}
-		// Startup and offscreen renders need the requested edges right away.
+		// Offscreen renders need the requested edges right away.
 		(wanted, Some(self.sh.pipes.multisampled(&gpu.device, wanted)))
 	}
 
@@ -3601,10 +3649,10 @@ impl Renderer {
 	/// and the MSAA sample count ([`RenderOptions::msaa`], lowered to what
 	/// the GPU supports: [`Self::samples`]). A change redraws everything the
 	/// next frame (cached layer rasters hold the old edges); an unchanged call
-	/// is free, so drivers call it every frame. A window drawing already keeps
-	/// its sample count until the pipelines of a new one are built, except to
-	/// switch MSAA off, or on OpenGL. It also takes the fragment canvas
-	/// cache policy ([`RenderOptions::fragment_retain_bytes`],
+	/// is free, so drivers call it every frame. A window keeps its sample
+	/// count (one, as it opens) until the pipelines of a new one are built,
+	/// except to switch MSAA off. It also takes the fragment canvas cache
+	/// policy ([`RenderOptions::fragment_retain_bytes`],
 	/// [`RenderOptions::fragment_retain_age`],
 	/// [`RenderOptions::planner_lanes`]).
 	pub fn set_options(&mut self, gpu: &Gpu, options: &RenderOptions) {
@@ -3793,6 +3841,7 @@ impl Renderer {
 		self.window_msaa.get_or_init(|| WindowMsaa {
 			wake:     wake.clone(),
 			drawn:    false,
+			first:    None,
 			direct:   None,
 			building: None,
 		});
@@ -3960,6 +4009,14 @@ impl Renderer {
 	#[cfg(native)]
 	pub fn when_landed(&self, wake: impl FnOnce() + Send + 'static) -> bool {
 		self.fragments.when_landed(wake)
+	}
+
+	/// After trimming a hidden window with no more submissions, wake it
+	/// once the GPU has finished with its retired imported images. The
+	/// owner can then trim again to finish handing those images back.
+	#[cfg(target_os = "macos")]
+	pub fn when_images_idle(&mut self, wake: impl FnOnce() + Send + 'static) -> bool {
+		shared_mut(&mut self.sh).externals.when_idle(wake)
 	}
 
 	/// Releases at once what [`Self::trim_fragments`] lets go of with time,
@@ -4678,8 +4735,7 @@ impl Renderer {
 		if placement.opaque.is_some()
 			&& let Some(window) = self.window_msaa.get_mut()
 		{
-			window.drawn = true;
-			window.direct = matches!(compose, Compose::Drawable { .. }).then_some(format);
+			window.drew(gpu, matches!(compose, Compose::Drawable { .. }).then_some(format));
 		}
 		let ms = ms_since;
 		let start = web_time::Instant::now();
@@ -5653,10 +5709,29 @@ mod tests {
 	#[cfg(native)]
 	#[test]
 	fn a_window_keeps_drawing_until_the_pipelines_of_a_new_sample_count_land() {
+		draws_until_msaa_lands(&Gpu::new().unwrap());
+	}
+
+	/// OpenGL links on its device's thread: the UI thread must not wait for
+	/// it either.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn an_opengl_window_keeps_drawing_until_the_pipelines_of_a_new_sample_count_land() {
+		let options = crate::GpuOptions { prefer: Some(gpu::Api::OpenGl), ..Default::default() };
+		let gpu = Gpu::with_options(options).unwrap();
+		// Systems without an OpenGL driver draw with Vulkan, tested above.
+		if gpu.api().is_gl() {
+			draws_until_msaa_lands(&gpu);
+		}
+	}
+
+	/// Changes the sample count of a window that drew while no pipeline can
+	/// build: it goes on drawing with the old one until the new one lands.
+	#[cfg(native)]
+	fn draws_until_msaa_lands(gpu: &Gpu) {
 		const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
-		let gpu = Gpu::new().unwrap();
-		let samples = supported_samples(&gpu, 4);
-		if samples == 1 || gpu.device.info().api.is_gl() {
+		let samples = supported_samples(gpu, 4);
+		if samples == 1 {
 			return;
 		}
 		let window = |gpu: &Gpu| {
@@ -5667,14 +5742,15 @@ mod tests {
 			});
 			(renderer, woken)
 		};
-		let (mut renderer, woken) = window(&gpu);
-		let (_other, other_woken) = window(&gpu);
+		let (mut renderer, woken) = window(gpu);
+		let (mut other, other_woken) = window(gpu);
+		let (mut opening, opening_woken) = window(gpu);
 		let mut scene = Scene::new(Rgba8::TRANSPARENT);
 		scene.fill(Rect::new(0.0, 0.0, 8.0, 8.0), Radii::ZERO, &Paint::Solid(Rgba::WHITE));
 		let draw = |renderer: &mut Renderer| {
 			let target = renderer.offscreen_target(&gpu.device, [8, 8], TARGET_FORMAT);
 			renderer.draw_frame(
-				&gpu,
+				gpu,
 				Placement { size: [8, 8], origin: None, format: TARGET_FORMAT, opaque: Some(true) },
 				&scene,
 				&mut NoGlyphs,
@@ -5684,7 +5760,7 @@ mod tests {
 				Encoding::Here,
 			);
 			let drawn = renderer.drawn.take().expect("the frame drew");
-			renderer.submit_frame(&gpu, &target, drawn, None, None);
+			renderer.submit_frame(gpu, &target, drawn, None, None);
 			renderer.end_window_frame();
 			assert_eq!(gpu.device.read_texture(&target, [3, 3, 1, 1]), [255; 4]);
 		};
@@ -5705,15 +5781,26 @@ mod tests {
 				let _ = gate.recv();
 			});
 		}
-		renderer.set_options(&gpu, &on);
+		renderer.set_options(gpu, &on);
 		assert_eq!(renderer.samples(), 1, "a frame waited for MSAA");
 		draw(&mut renderer);
 		let first = building(&renderer);
-		renderer.set_options(&gpu, &off);
-		renderer.set_options(&gpu, &on);
+		renderer.set_options(gpu, &off);
+		renderer.set_options(gpu, &on);
 		assert!(building(&renderer).same_channel(&first), "a second build beside the first");
 		draw(&mut renderer);
 		assert!(woken.is_empty() && !renderer.pipelines_landed());
+
+		// A window opening with MSAA on shows its first frame without it.
+		opening.set_options(gpu, &on);
+		assert_eq!(opening.samples(), 1, "the first frame waited for MSAA");
+		draw(&mut opening);
+		building(&opening);
+		// Switched off before the first frame: nothing to build.
+		other.set_options(gpu, &on);
+		other.set_options(gpu, &off);
+		draw(&mut other);
+		assert!(other.window_msaa.get().unwrap().building.is_none(), "a build no frame needs");
 
 		let epoch = renderer.sh.pipes.ready_epoch();
 		drop(open);
@@ -5723,21 +5810,25 @@ mod tests {
 		assert!(other_woken.is_empty(), "another window woke");
 		let copies = renderer.sh.pipes.warm.copies.lock().clone();
 		assert!(!copies.contains_key(&(TARGET_FORMAT, samples, true)), "a copy no frame here makes");
-		renderer.set_options(&gpu, &on);
+		renderer.set_options(gpu, &on);
 		assert_eq!(renderer.samples(), samples);
 		assert!(!renderer.pipelines_landed());
 		draw(&mut renderer);
+		opening_woken.recv_timeout(PATIENCE).unwrap();
+		opening.set_options(gpu, &on);
+		assert_eq!(opening.samples(), samples);
+		draw(&mut opening);
 
 		// Switched off meanwhile: what lands then is dropped, not drawn with.
-		let lower = supported_samples(&gpu, samples - 1);
+		let lower = supported_samples(gpu, samples - 1);
 		if lower > 1 {
-			renderer.set_options(&gpu, &RenderOptions { msaa: lower, ..on });
+			renderer.set_options(gpu, &RenderOptions { msaa: lower, ..on });
 			assert_eq!(renderer.samples(), samples, "the old level should keep drawing");
-			renderer.set_options(&gpu, &off);
+			renderer.set_options(gpu, &off);
 			assert_eq!(renderer.samples(), 1);
 			woken.recv_timeout(PATIENCE).unwrap();
 		}
-		renderer.set_options(&gpu, &off);
+		renderer.set_options(gpu, &off);
 		assert_eq!(renderer.samples(), 1);
 		assert!(!renderer.pipelines_landed(), "a window redraws for nothing");
 	}

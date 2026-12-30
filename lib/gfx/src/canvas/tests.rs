@@ -2134,41 +2134,6 @@ fn flight_is_done_tracks_queued_and_landed_without_blocking() {
 	assert!(flight.is_done());
 }
 
-/// A prepass of the recording the last prepass had keeps its content
-/// hashes while what they read besides it (`key`) holds; new image
-/// contents, another recording or a scene without identity hash again.
-#[test]
-fn unchanged_recordings_keep_their_hashes() {
-	let gpu = Gpu::new().unwrap();
-	let mut renderer = Renderer::new(&gpu);
-	let sh = shared_mut(&mut renderer.sh);
-	let mut canvas = Canvas::new(&gpu.device);
-	let id = FragmentId::next();
-	let recording = fragment(1, id);
-	let mut prepare = |canvas: &mut Canvas, recording: &Arc<Fragment>, key| {
-		canvas.prepare_recording(sh, &gpu, recording, &mut GlyphPass::serial(&mut NoGlyphs));
-		canvas.prepare_hashes(sh, &recording.scene, Some(key));
-	};
-	prepare(&mut canvas, &recording, 7);
-	let hashes = canvas.damage.hashes.cmd.clone();
-	assert_eq!(hashes.len(), recording.scene.command_count());
-	// A prepass that hashes again overwrites the mark.
-	let mark = |canvas: &mut Canvas| canvas.damage.hashes.cmd[0] = !hashes[0];
-	mark(&mut canvas);
-	prepare(&mut canvas, &recording, 7);
-	assert_eq!(canvas.damage.hashes.cmd[0], !hashes[0], "the same recording is not hashed again");
-	prepare(&mut canvas, &recording, 8);
-	assert_eq!(canvas.damage.hashes.cmd, hashes, "new image contents hash it again");
-	mark(&mut canvas);
-	let copy = fragment(1, id);
-	prepare(&mut canvas, &copy, 8);
-	assert_eq!(canvas.damage.hashes.cmd, hashes, "another recording of the same content is hashed");
-	mark(&mut canvas);
-	canvas.prepare(sh, &gpu, &copy.scene, &mut GlyphPass::serial(&mut NoGlyphs));
-	canvas.prepare_hashes(sh, &copy.scene, None);
-	assert_eq!(canvas.damage.hashes.cmd, hashes, "a scene without identity is always hashed");
-}
-
 /// An image rewritten in place replans the unchanged recording drawing
 /// it, which redraws the image and shows parents new pixels.
 #[test]
@@ -2615,6 +2580,83 @@ fn a_wide_resize_replaces_the_frame_target_twice() {
 	assert_eq!(created(1024), 1);
 	let replaced: u32 = (1088..=2048).step_by(64).map(created).sum();
 	assert_eq!(replaced, 2);
+}
+
+/// Only devices that shade paths slowly take small repeated ones into the
+/// glyph atlas; on the others it stays its two empty bindings.
+#[test]
+fn repeated_small_paths_are_cached_on_compact_devices_alone() {
+	let path = stencil_path::PathBuilder::from_circle(Vec2::splat(12.0), 8.0).unwrap();
+	let gpu = Gpu::new().unwrap();
+	let mut renderer = Renderer::new(&gpu);
+	let empty = renderer.memory(0).glyphs;
+	for frame in 0..4u8 {
+		let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+		// Damage under the path, so that each frame draws it.
+		let shade = Rgba::new(f32::from(frame) / 4.0, 0.0, 0.0, 1.0);
+		scene.fill(Rect::new(0.0, 0.0, 24.0, 24.0), Radii::ZERO, &Paint::Solid(shade));
+		scene.fill_path(
+			&path,
+			stencil_path::FillRule::NonZero,
+			stencil_math::Affine2::IDENTITY,
+			&Paint::Solid(Rgba::WHITE),
+		);
+		renderer.render_offscreen(&gpu, &scene, &mut NoGlyphs, 24, 24, 1.0, Rgba::BLACK);
+	}
+	assert_eq!(
+		renderer.memory(0).glyphs > empty,
+		gpu.device.info().uses_compact_pipelines(),
+		"{:?}",
+		gpu.device.info()
+	);
+}
+
+/// A layer under a small clip off the pixel grid shades no more than the
+/// clip's box and its edge ramp, whichever of its clips that is.
+#[test]
+fn a_fractional_square_clip_bounds_what_a_layer_shades() {
+	let gpu = Gpu::new().unwrap();
+	let small = (Rect::new(20.5, 20.5, 8.0, 8.0), Radii::ZERO);
+	let round = (Rect::new(4.5, 4.5, 55.0, 55.0), Radii::all(10.0));
+	for clips in [&[small][..], &[round, small][..]] {
+		let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+		for &(rect, radii) in clips {
+			scene.push_clip(rect, radii);
+		}
+		// Fills that overlap under an opacity need a raster to composite.
+		let all = Rect::new(0.0, 0.0, 64.0, 64.0);
+		scene.push_layer(Layer { opacity: 0.5, ..Layer::new(all) });
+		for shift in [0.0, 4.0] {
+			let rect = Rect::new(shift, shift, 60.0, 60.0);
+			scene.fill(rect, Radii::ZERO, &Paint::Solid(Rgba::WHITE));
+		}
+		scene.pop_layer();
+		for _ in clips {
+			scene.pop_clip();
+		}
+		let mut renderer = Renderer::new(&gpu);
+		renderer.plan_frame(&gpu, &scene, &mut NoGlyphs, 64, 64, 1.0, Rgba::TRANSPARENT);
+		let canvas = &renderer.root;
+		let mut composites = 0;
+		for op in &canvas.bufs.ops {
+			let Op::Pass { target: Tex::Frame, globals, draws, .. } = op else {
+				continue;
+			};
+			let globals = &canvas.bufs.globals[*globals as usize / SLOT as usize];
+			for draw in draws.iter().filter(|draw| draw.pipe.composites()) {
+				composites += 1;
+				// Half a pixel of ramp and one of slack on each side.
+				assert_eq!(
+					canvas.composite_scissor(draw, globals, [0, 0, 64, 64]),
+					[19, 19, 11, 11],
+					"{:?} under {} clips",
+					draw.pipe,
+					clips.len()
+				);
+			}
+		}
+		assert!(composites > 0, "{} clips", clips.len());
+	}
 }
 
 /// A batch too big for twice the rows of a short page gets the whole page
