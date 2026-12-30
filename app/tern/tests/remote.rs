@@ -1422,15 +1422,17 @@ fn a_plugin_updated_while_the_link_was_down_shows_its_new_ui_after_the_reconnect
 			.new_plugin_block(host, "hello.hello", Vec::new(), None, Where::Beside)
 			.expect("the host's plugin defines the block")
 	};
-	let draws = |app: &mut Tern, pane: u64, text: &str| {
-		view_until(app, &format!("block {pane} drawing {text:?}"), |app| {
-			let (bundle, _) = app.session.plugin_ui(pane)?;
-			let root = app.stage.pane_root(pane)?;
-			(bundle.source.contains(text) && app.ui.text_content(root).contains(text)).then_some(())
+	let draws = |app: &mut Tern, panes: &[u64], text: &str| {
+		view_until(app, &format!("blocks {panes:?} drawing {text:?}"), |app| {
+			panes.iter().try_for_each(|&pane| {
+				let (bundle, _) = app.session.plugin_ui(pane)?;
+				let root = app.stage.pane_root(pane)?;
+				(bundle.source.contains(text) && app.ui.text_content(root).contains(text)).then_some(())
+			})
 		});
 	};
 	let kept = open(&mut app);
-	draws(&mut app, kept, "version 1");
+	draws(&mut app, &[kept], "version 1");
 
 	// The service goes; the daemon behind it runs on and reloads the plugin.
 	let port = server.port;
@@ -1455,9 +1457,9 @@ fn a_plugin_updated_while_the_link_was_down_shows_its_new_ui_after_the_reconnect
 		home.to_str().expect("a UTF-8 path"),
 	)]);
 
-	draws(&mut app, kept, "version 2");
+	draws(&mut app, &[kept], "version 2");
 	let new = open(&mut app);
-	draws(&mut app, new, "version 2");
+	draws(&mut app, &[kept, new], "version 2");
 }
 
 #[test]
